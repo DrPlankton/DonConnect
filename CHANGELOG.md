@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.13.0-beta.3.16 - DonConnect Beta 3 Hotfix 16
+
+- The provider connection page no longer saves an empty/unchecked state after a load error or `Failed to fetch`; Save is disabled until the current settings are loaded.
+- Provider diagnostics now distinguishes enabled providers with errors from truly disabled providers.
+- Hardened HTTP networking for DonationAlerts, DonatePay, and other HTTP providers with TLS 1.2, no `Expect: 100-continue`, stable timeouts, and a DonConnect `User-Agent`.
+- DonationAlerts no longer overwrites an existing refresh token when the API refresh response only contains a new access token.
+- Fixed comma/locale amount parsing: values like `2,99 EUR`, `2.99 USD`, and `1 234,56` now convert as decimals instead of whole numbers.
+- Removed historical/all-time Bits-style sections from DonConnect Credits so Beta 3 Credits remain stream-session oriented.
+
 ## 0.13.0-beta.3.15 - DonConnect Beta 3 Hotfix 15
 
 - The timer widget no longer shows the last-donor line; that block remains goal-only.

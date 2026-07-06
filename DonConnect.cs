@@ -16,7 +16,7 @@ public class CPHInline
 {
     private static DonationBridgeRuntime Runtime;
     private static readonly object GlobalDedupeLock = new object();
-    private const string CurrentVersion = "0.13.0-beta.3.15";
+    private const string CurrentVersion = "0.13.0-beta.3.16";
     private const string UpdateFeedUrl = "https://raw.githubusercontent.com/DrPlankton/DonConnect/main/version.json";
 
     public void Init()
@@ -347,7 +347,7 @@ public class CPHInline
         string background = FirstNonEmpty(ReadArg("STREAMERBOT_CREDITS_BG"), ReadArg("streamerbotCreditsBg"), "transparent");
         string font = FirstNonEmpty(ReadArg("STREAMERBOT_CREDITS_FONT"), ReadArg("streamerbotCreditsFont"), "Segoe UI, Arial, sans-serif");
         string labels = FirstNonEmpty(ReadArg("STREAMERBOT_CREDITS_SECTION_LABELS"), ReadArg("streamerbotCreditsSectionLabels"), DefaultCreditsLabels());
-        string hideSections = FirstNonEmpty(ReadArg("STREAMERBOT_CREDITS_HIDE_SECTIONS"), ReadArg("streamerbotCreditsHideSections"), "Users,allBits,monthBits,weekBits");
+        string hideSections = FirstNonEmpty(ReadArg("STREAMERBOT_CREDITS_HIDE_SECTIONS"), ReadArg("streamerbotCreditsHideSections"), "Users,allBits,monthBits,weekBits,TopBits,All Bits,Month Bits,Week Bits,Channel Rewards");
         string showSections = FirstNonEmpty(ReadArg("STREAMERBOT_CREDITS_SHOW_SECTIONS"), ReadArg("streamerbotCreditsShowSections"), "");
 
         Runtime.Settings.Set("STREAMERBOT_CREDITS_ENABLED", enabled.Trim(), true);
@@ -470,8 +470,8 @@ public class CPHInline
         EnsureRuntime();
         decimal amount;
         decimal seconds;
-        decimal.TryParse(FirstNonEmpty(ReadArg("timerEventAmount"), ReadArg("bits"), ReadArg("amount"), "0"), NumberStyles.Any, CultureInfo.InvariantCulture, out amount);
-        decimal.TryParse(FirstNonEmpty(ReadArg("timerEventSeconds"), "0"), NumberStyles.Any, CultureInfo.InvariantCulture, out seconds);
+        DonConnectNumbers.TryParseDecimal(FirstNonEmpty(ReadArg("timerEventAmount"), ReadArg("bits"), ReadArg("amount"), "0"), out amount);
+        DonConnectNumbers.TryParseDecimal(FirstNonEmpty(ReadArg("timerEventSeconds"), "0"), out seconds);
         string currency = FirstNonEmpty(ReadArg("timerEventCurrency"), ReadArg("currency"), Runtime.Settings.Get("timer.currency", "RUB"));
         string source = FirstNonEmpty(ReadArg("timerEventSource"), "Streamer.bot event");
         Runtime.AddTimerContribution(amount, currency, seconds, source);
@@ -515,13 +515,13 @@ public class CPHInline
 
     private double ParseDouble(string value, double fallback)
     {
-        double result;
-        return double.TryParse(value, NumberStyles.Any, CultureInfo.InvariantCulture, out result) ? result : fallback;
+        decimal result;
+        return DonConnectNumbers.TryParseDecimal(value, out result) ? (double)result : fallback;
     }
 
     private string DefaultCreditsLabels()
     {
-        return "Follows=\u041d\u043e\u0432\u044b\u0435 \u0444\u043e\u043b\u043b\u043e\u0432\u0435\u0440\u044b;Cheers=Bits / Cheers;Subs=\u041f\u043e\u0434\u043f\u0438\u0441\u043a\u0438;ReSubs=\u041f\u0440\u043e\u0434\u043b\u0435\u043d\u0438\u044f \u043f\u043e\u0434\u043f\u0438\u0441\u043a\u0438;GiftSubs=\u041f\u043e\u0434\u0430\u0440\u043e\u0447\u043d\u044b\u0435 \u043f\u043e\u0434\u043f\u0438\u0441\u043a\u0438;GiftBombs=\u041c\u0430\u0441\u0441\u043e\u0432\u044b\u0435 \u0433\u0438\u0444\u0442\u044b;Raided=\u0420\u0435\u0439\u0434\u044b;Moderator=\u041c\u043e\u0434\u0435\u0440\u0430\u0442\u043e\u0440\u044b;VIPs=VIP;Users=\u0417\u0440\u0438\u0442\u0435\u043b\u0438;allBits=\u0422\u043e\u043f Bits \u0437\u0430 \u0432\u0441\u0435 \u0432\u0440\u0435\u043c\u044f;monthBits=\u0422\u043e\u043f Bits \u0437\u0430 \u043c\u0435\u0441\u044f\u0446;weekBits=\u0422\u043e\u043f Bits \u0437\u0430 \u043d\u0435\u0434\u0435\u043b\u044e;\u0434\u043e\u043d\u0430\u0442\u044b=\u0414\u043e\u043d\u0430\u0442\u044b";
+        return "Follows=\u041d\u043e\u0432\u044b\u0435 \u0444\u043e\u043b\u043b\u043e\u0432\u0435\u0440\u044b;Cheers=Bits / Cheers;Subs=\u041f\u043e\u0434\u043f\u0438\u0441\u043a\u0438;ReSubs=\u041f\u0440\u043e\u0434\u043b\u0435\u043d\u0438\u044f \u043f\u043e\u0434\u043f\u0438\u0441\u043a\u0438;GiftSubs=\u041f\u043e\u0434\u0430\u0440\u043e\u0447\u043d\u044b\u0435 \u043f\u043e\u0434\u043f\u0438\u0441\u043a\u0438;GiftBombs=\u041c\u0430\u0441\u0441\u043e\u0432\u044b\u0435 \u0433\u0438\u0444\u0442\u044b;Raided=\u0420\u0435\u0439\u0434\u044b;Moderator=\u041c\u043e\u0434\u0435\u0440\u0430\u0442\u043e\u0440\u044b;VIPs=VIP;Users=\u0417\u0440\u0438\u0442\u0435\u043b\u0438;\u0434\u043e\u043d\u0430\u0442\u044b=\u0414\u043e\u043d\u0430\u0442\u044b";
     }
 
     public bool Status()
@@ -771,6 +771,7 @@ public class CPHInline
 
         public DonationBridgeRuntime(IInlineInvokeProxy cph, Dictionary<string, object> args)
         {
+            DonConnectNetwork.Configure();
             CPH = cph;
             Args = args;
             Settings = new BridgeSettings(cph);
@@ -858,10 +859,10 @@ public class CPHInline
 
         private string DownloadText(string url)
         {
+            DonConnectNetwork.Configure();
             var request = (HttpWebRequest)WebRequest.Create(url);
             request.Method = "GET";
-            request.Timeout = 5000;
-            request.ReadWriteTimeout = 5000;
+            DonConnectNetwork.ApplyJsonDefaults(request, 5000);
             request.UserAgent = "DonConnect/" + CurrentVersion;
             using (var response = (HttpWebResponse)request.GetResponse())
             using (var stream = response.GetResponseStream())
@@ -1871,7 +1872,7 @@ public class CPHInline
             string id = ReadRuntimeArg("donationId", Settings.Get("lastDonation.id", ""));
             string raw = ReadRuntimeArg("donationRawJson", "");
             decimal amount;
-            decimal.TryParse(amountText, NumberStyles.Any, CultureInfo.InvariantCulture, out amount);
+            DonConnectNumbers.TryParseDecimal(amountText, out amount);
             return new UnifiedDonationEvent
             {
                 Source = source,
@@ -2357,11 +2358,10 @@ public class CPHInline
             {
                 string template = Settings.Get("currency.apiUrl", "https://open.er-api.com/v6/latest/{FROM}");
                 string url = template.Replace("{FROM}", Uri.EscapeDataString(from)).Replace("{TO}", Uri.EscapeDataString(to));
+                DonConnectNetwork.Configure();
                 var request = (HttpWebRequest)WebRequest.Create(url);
                 request.Method = "GET";
-                request.Accept = "application/json";
-                request.Timeout = 4000;
-                request.ReadWriteTimeout = 4000;
+                DonConnectNetwork.ApplyJsonDefaults(request, 5000);
                 using (var response = (HttpWebResponse)request.GetResponse())
                 using (var stream = response.GetResponseStream())
                 using (var reader = new StreamReader(stream, Encoding.UTF8))
@@ -2369,7 +2369,7 @@ public class CPHInline
                     JToken root = JToken.Parse(reader.ReadToEnd());
                     JToken token = root["rates"] != null ? root["rates"][to] : null;
                     decimal parsed;
-                    if (token != null && decimal.TryParse(token.ToString(), NumberStyles.Any, CultureInfo.InvariantCulture, out parsed) && parsed > 0)
+                    if (token != null && DonConnectNumbers.TryParseDecimal(token.ToString(), out parsed) && parsed > 0)
                     {
                         rate = parsed;
                         return true;
@@ -2399,7 +2399,7 @@ public class CPHInline
                 minutes = 1;
             if (DateTime.UtcNow - fetchedAt.ToUniversalTime() > TimeSpan.FromMinutes(minutes))
                 return false;
-            return decimal.TryParse(Settings.Get(key, "0"), NumberStyles.Any, CultureInfo.InvariantCulture, out rate) && rate > 0;
+            return DonConnectNumbers.TryParseDecimal(Settings.Get(key, "0"), out rate) && rate > 0;
         }
 
         private void SaveCachedRate(string from, string to, decimal rate)
@@ -2426,17 +2426,53 @@ public class CPHInline
         private Dictionary<string, decimal> ParseManualRates(string value)
         {
             var result = new Dictionary<string, decimal>(StringComparer.OrdinalIgnoreCase);
-            string[] items = (value ?? "").Split(new[] { ';', ',', '\n', '\r' }, StringSplitOptions.RemoveEmptyEntries);
-            foreach (string item in items)
+            foreach (string item in SplitManualRateItems(value))
             {
                 int index = item.IndexOf('=');
                 if (index <= 0)
                     continue;
                 string code = NormalizeCurrency(item.Substring(0, index));
                 decimal parsed;
-                if (!string.IsNullOrWhiteSpace(code) && decimal.TryParse(item.Substring(index + 1).Trim(), NumberStyles.Any, CultureInfo.InvariantCulture, out parsed))
+                if (!string.IsNullOrWhiteSpace(code) && DonConnectNumbers.TryParseDecimal(item.Substring(index + 1).Trim(), out parsed))
                     result[code] = parsed;
             }
+            return result;
+        }
+
+        private List<string> SplitManualRateItems(string value)
+        {
+            var result = new List<string>();
+            string text = value ?? "";
+            int start = 0;
+            for (int i = 0; i < text.Length; i++)
+            {
+                char ch = text[i];
+                bool split = ch == ';' || ch == '\n' || ch == '\r';
+                if (!split && ch == ',')
+                {
+                    int probe = i + 1;
+                    while (probe < text.Length && char.IsWhiteSpace(text[probe]))
+                        probe++;
+                    int codeStart = probe;
+                    while (probe < text.Length && char.IsLetter(text[probe]))
+                        probe++;
+                    while (probe < text.Length && char.IsWhiteSpace(text[probe]))
+                        probe++;
+                    split = probe > codeStart && probe < text.Length && text[probe] == '=';
+                }
+
+                if (!split)
+                    continue;
+
+                string item = text.Substring(start, i - start).Trim();
+                if (!string.IsNullOrWhiteSpace(item))
+                    result.Add(item);
+                start = i + 1;
+            }
+
+            string last = text.Substring(start).Trim();
+            if (!string.IsNullOrWhiteSpace(last))
+                result.Add(last);
             return result;
         }
 
@@ -2478,7 +2514,7 @@ public class CPHInline
         private decimal ReadDecimalSetting(string key, decimal fallback)
         {
             decimal value;
-            return decimal.TryParse(Settings.Get(key, fallback.ToString(CultureInfo.InvariantCulture)), NumberStyles.Any, CultureInfo.InvariantCulture, out value) ? value : fallback;
+            return DonConnectNumbers.TryParseDecimal(Settings.Get(key, fallback.ToString(CultureInfo.InvariantCulture)), out value) ? value : fallback;
         }
 
         private int ReadIntSetting(string key, int fallback)
@@ -2588,12 +2624,11 @@ public class CPHInline
 
         private void PostJson(string url, string json)
         {
+            DonConnectNetwork.Configure();
             var request = (HttpWebRequest)WebRequest.Create(url);
             request.Method = "POST";
             request.ContentType = "application/json";
-            request.Accept = "application/json";
-            request.Timeout = 3000;
-            request.ReadWriteTimeout = 3000;
+            DonConnectNetwork.ApplyJsonDefaults(request, 3000);
 
             byte[] body = Encoding.UTF8.GetBytes(json ?? "{}");
             request.ContentLength = body.Length;
@@ -3107,6 +3142,139 @@ public static class DonConnectShell
     }
 }
 
+public static class DonConnectNetwork
+{
+    private static int Configured;
+
+    public static void Configure()
+    {
+        if (Interlocked.Exchange(ref Configured, 1) == 1)
+            return;
+
+        try
+        {
+            ServicePointManager.SecurityProtocol = ServicePointManager.SecurityProtocol | SecurityProtocolType.Tls12;
+        }
+        catch
+        {
+            try { ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072; } catch { }
+        }
+
+        try { ServicePointManager.Expect100Continue = false; } catch { }
+        try { ServicePointManager.DefaultConnectionLimit = Math.Max(ServicePointManager.DefaultConnectionLimit, 16); } catch { }
+    }
+
+    public static void ApplyJsonDefaults(HttpWebRequest request, int timeoutMs)
+    {
+        if (request == null)
+            return;
+
+        Configure();
+        int safeTimeout = Math.Max(1000, timeoutMs);
+        request.Accept = "application/json";
+        request.UserAgent = "DonConnect/0.13.0-beta.3.16";
+        request.Timeout = safeTimeout;
+        request.ReadWriteTimeout = safeTimeout;
+        request.KeepAlive = false;
+
+        try { request.AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate; } catch { }
+    }
+}
+
+public static class DonConnectNumbers
+{
+    public static bool TryParseDecimal(string raw, out decimal value)
+    {
+        value = 0;
+        string normalized = NormalizeDecimalText(raw);
+        return !string.IsNullOrWhiteSpace(normalized)
+            && decimal.TryParse(normalized, NumberStyles.AllowLeadingSign | NumberStyles.AllowDecimalPoint, CultureInfo.InvariantCulture, out value);
+    }
+
+    public static decimal ParseDecimal(string raw, decimal fallback)
+    {
+        decimal value;
+        return TryParseDecimal(raw, out value) ? value : fallback;
+    }
+
+    private static string NormalizeDecimalText(string raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+            return "";
+
+        var builder = new StringBuilder();
+        foreach (char ch in raw.Trim())
+        {
+            if (char.IsDigit(ch) || ch == '.' || ch == ',' || ch == '-' || ch == '+')
+                builder.Append(ch);
+        }
+
+        string text = builder.ToString();
+        if (string.IsNullOrWhiteSpace(text))
+            return "";
+
+        int lastDot = text.LastIndexOf('.');
+        int lastComma = text.LastIndexOf(',');
+        if (lastDot >= 0 && lastComma >= 0)
+        {
+            char decimalSeparator = lastDot > lastComma ? '.' : ',';
+            char groupSeparator = decimalSeparator == '.' ? ',' : '.';
+            return text.Replace(groupSeparator.ToString(), "").Replace(decimalSeparator, '.');
+        }
+
+        if (lastComma >= 0)
+            return NormalizeSingleSeparator(text, ',');
+        if (lastDot >= 0)
+            return NormalizeSingleSeparator(text, '.');
+        return text;
+    }
+
+    private static string NormalizeSingleSeparator(string text, char separator)
+    {
+        int count = 0;
+        foreach (char ch in text)
+            if (ch == separator)
+                count++;
+
+        if (count == 1)
+        {
+            int index = text.LastIndexOf(separator);
+            int digitsAfter = CountDigits(text, index + 1, text.Length);
+            int digitsBefore = CountDigits(text, 0, index);
+            if (digitsAfter == 3 && digitsBefore >= 1)
+                return text.Replace(separator.ToString(), "");
+            return text.Replace(separator, '.');
+        }
+
+        string[] parts = text.Split(separator);
+        bool grouped = parts.Length > 1 && CountDigits(parts[0]) >= 1;
+        for (int i = 1; i < parts.Length; i++)
+            grouped = grouped && CountDigits(parts[i]) == 3;
+
+        if (grouped)
+            return text.Replace(separator.ToString(), "");
+
+        int last = text.LastIndexOf(separator);
+        return text.Substring(0, last).Replace(separator.ToString(), "") + "." + text.Substring(last + 1).Replace(separator.ToString(), "");
+    }
+
+    private static int CountDigits(string text)
+    {
+        return CountDigits(text, 0, text == null ? 0 : text.Length);
+    }
+
+    private static int CountDigits(string text, int start, int end)
+    {
+        int count = 0;
+        if (string.IsNullOrEmpty(text))
+            return 0;
+        for (int i = Math.Max(0, start); i < Math.Min(text.Length, end); i++)
+            if (char.IsDigit(text[i]))
+                count++;
+        return count;
+    }
+}
+
 public class UnifiedDonationEvent
 {
     public string Source { get; set; }
@@ -3227,9 +3395,18 @@ public class DonationAlertsProvider : IDonationProvider
         string accessToken = Settings.Get(ProviderKey + ".accessToken", "");
         if (string.IsNullOrWhiteSpace(accessToken))
         {
-            Logger.Warn("DonationAlerts включен, но access token отсутствует. Запустите AuthorizeDonationAlerts.");
-            ProviderDiagnostics.Missing(Settings, ProviderKey, "missing access token");
-            return Task.FromResult(0);
+            if (TryRefreshToken())
+            {
+                accessToken = Settings.Get(ProviderKey + ".accessToken", "");
+                Logger.Info("DonationAlerts: access token восстановлен через refresh token.");
+            }
+
+            if (string.IsNullOrWhiteSpace(accessToken))
+            {
+                Logger.Warn("DonationAlerts включен, но access token отсутствует. Запустите AuthorizeDonationAlerts.");
+                ProviderDiagnostics.Missing(Settings, ProviderKey, "missing access token");
+                return Task.FromResult(0);
+            }
         }
 
         Cancellation = new CancellationTokenSource();
@@ -3575,8 +3752,17 @@ public class DonationAlertsProvider : IDonationProvider
 
     private void SaveTokens(JObject json)
     {
-        Settings.Set(ProviderKey + ".accessToken", SafeString(json["access_token"]), true);
-        Settings.Set(ProviderKey + ".refreshToken", SafeString(json["refresh_token"]), true);
+        string accessToken = SafeString(json["access_token"]).Trim();
+        string refreshToken = SafeString(json["refresh_token"]).Trim();
+
+        if (string.IsNullOrWhiteSpace(accessToken))
+            throw new Exception("DonationAlerts не вернул access_token.");
+
+        Settings.Set(ProviderKey + ".accessToken", accessToken, true);
+        if (!string.IsNullOrWhiteSpace(refreshToken))
+            Settings.Set(ProviderKey + ".refreshToken", refreshToken, true);
+        else
+            Logger.Warn("DonationAlerts не вернул refresh_token. Старый refresh token оставлен без изменений.");
     }
 
     private string WaitForOAuthCode()
@@ -3640,9 +3826,11 @@ public class DonationAlertsProvider : IDonationProvider
 
     private static string HttpJson(string method, string url, string payload, Dictionary<string, string> headers)
     {
+        DonConnectNetwork.Configure();
         var request = (HttpWebRequest)WebRequest.Create(url);
         request.Method = method;
         request.ContentType = "application/json";
+        DonConnectNetwork.ApplyJsonDefaults(request, 15000);
 
         if (headers != null)
         {
@@ -3678,7 +3866,7 @@ public class DonationAlertsProvider : IDonationProvider
     private static decimal SafeDecimal(JToken token)
     {
         decimal value;
-        return decimal.TryParse(SafeString(token), NumberStyles.Any, CultureInfo.InvariantCulture, out value) ? value : 0;
+        return DonConnectNumbers.TryParseDecimal(SafeString(token), out value) ? value : 0;
     }
 
     private static string FirstNonEmpty(params string[] values)
@@ -3784,9 +3972,10 @@ public class GenericApiProvider : IDonationProvider
 
     private List<UnifiedDonationEvent> Fetch(string endpoint)
     {
+        DonConnectNetwork.Configure();
         var request = (HttpWebRequest)WebRequest.Create(endpoint);
         request.Method = "GET";
-        request.Accept = "application/json";
+        DonConnectNetwork.ApplyJsonDefaults(request, 15000);
 
         string token = Settings.Get("generic.token", "");
         if (!string.IsNullOrWhiteSpace(token))
@@ -3834,7 +4023,7 @@ public class GenericApiProvider : IDonationProvider
     private static decimal DecimalValue(JToken token, string name)
     {
         decimal value;
-        return decimal.TryParse(Value(token, name), NumberStyles.Any, CultureInfo.InvariantCulture, out value) ? value : 0;
+        return DonConnectNumbers.TryParseDecimal(Value(token, name), out value) ? value : 0;
     }
 
     private static string First(params string[] values)
@@ -4060,7 +4249,7 @@ public class StreamElementsProvider : IDonationProvider
     private static decimal SafeDecimal(JToken token)
     {
         decimal value;
-        return decimal.TryParse(SafeString(token), NumberStyles.Any, CultureInfo.InvariantCulture, out value) ? value : 0;
+        return DonConnectNumbers.TryParseDecimal(SafeString(token), out value) ? value : 0;
     }
 
     private static DateTime SafeDate(string value)
@@ -4218,9 +4407,10 @@ public class StreamlabsProvider : IDonationProvider
 
     internal static string HttpGet(string url, Dictionary<string, string> headers)
     {
+        DonConnectNetwork.Configure();
         var request = (HttpWebRequest)WebRequest.Create(url);
         request.Method = "GET";
-        request.Accept = "application/json";
+        DonConnectNetwork.ApplyJsonDefaults(request, 15000);
         if (headers != null)
             foreach (var header in headers)
                 request.Headers[header.Key] = header.Value;
@@ -4256,7 +4446,7 @@ public class StreamlabsProvider : IDonationProvider
     internal static decimal Dec(string value)
     {
         decimal result;
-        return decimal.TryParse(value, NumberStyles.Any, CultureInfo.InvariantCulture, out result) ? result : 0;
+        return DonConnectNumbers.TryParseDecimal(value, out result) ? result : 0;
     }
 
     internal static DateTime Date(string value)
@@ -4684,9 +4874,10 @@ public class DonatePayProvider : IDonationProvider
 
     private static string HttpGetJson(string url)
     {
+        DonConnectNetwork.Configure();
         var request = (HttpWebRequest)WebRequest.Create(url);
         request.Method = "GET";
-        request.Accept = "application/json";
+        DonConnectNetwork.ApplyJsonDefaults(request, 15000);
 
         using (var response = (HttpWebResponse)request.GetResponse())
         using (var stream = response.GetResponseStream())
@@ -4702,15 +4893,7 @@ public class DonatePayProvider : IDonationProvider
     private static decimal SafeDecimal(string value)
     {
         decimal result;
-        if (decimal.TryParse(value, NumberStyles.Any, CultureInfo.InvariantCulture, out result))
-            return result;
-        if (!string.IsNullOrWhiteSpace(value))
-        {
-            string normalized = value.Trim().Replace(" ", "").Replace(',', '.');
-            if (decimal.TryParse(normalized, NumberStyles.Any, CultureInfo.InvariantCulture, out result))
-                return result;
-        }
-        return 0;
+        return DonConnectNumbers.TryParseDecimal(value, out result) ? result : 0;
     }
 
     private static DateTime SafeDate(string value)
@@ -5862,11 +6045,10 @@ public class WidgetSettings
     private static double DoubleValue(JObject json, string name, double fallback)
     {
         JToken token = json[name];
-        double value;
+        decimal value;
         if (token == null)
             return fallback;
-        string raw = token.ToString().Trim().Replace(',', '.');
-        return double.TryParse(raw, NumberStyles.Any, CultureInfo.InvariantCulture, out value) ? value : fallback;
+        return DonConnectNumbers.TryParseDecimal(token.ToString(), out value) ? (double)value : fallback;
     }
 
     private static string StringValue(JObject json, string name, string fallback)
@@ -5962,7 +6144,7 @@ public class DonConnectWidgetServer
 {
     private const string Host = "127.0.0.1";
     private const int DefaultPort = 3987;
-    private const string EditorVersion = "0.13.0-beta.3.15";
+    private const string EditorVersion = "0.13.0-beta.3.16";
     private const int MaxHttpBodyBytes = 48 * 1024 * 1024;
     private const int MaxAlertMediaBytes = 32 * 1024 * 1024;
     private readonly BridgeSettings BridgeSettings;
@@ -7279,6 +7461,8 @@ public class DonConnectWidgetServer
             return null;
 
         JObject result = (JObject)source.DeepClone();
+        RemoveHistoricalNativeCreditsSections(result);
+
         JObject credits = TryLoadStreamerBotCreditsSettings();
         if (credits == null)
             return result;
@@ -7326,35 +7510,17 @@ public class DonConnectWidgetServer
             });
         }
 
-        JArray topEvents = credits["topEvents"] as JArray;
-        if (topEvents != null)
-        {
-            HashSet<int> topIndexes = JsonIntSet(topEvents);
-            JObject top = ChildObject(result, "Top", "top");
-            RemoveDisabledCreditsSections(top, topIndexes, new[]
-            {
-                new CreditsSectionIndex(0, "allBits", "AllBits"),
-                new CreditsSectionIndex(1, "monthBits", "MonthBits"),
-                new CreditsSectionIndex(2, "weekBits", "WeekBits"),
-                new CreditsSectionIndex(3, "channelRewards", "ChannelRewards")
-            });
-
-            JObject topBits = ChildObject(result, "TopBits", "topBits");
-            RemoveDisabledCreditsSections(topBits, topIndexes, new[]
-            {
-                new CreditsSectionIndex(0, "All", "all"),
-                new CreditsSectionIndex(1, "Month", "month"),
-                new CreditsSectionIndex(2, "Week", "week")
-            });
-            if (!topIndexes.Contains(3))
-                RemoveProperties(result, "TopChannelRewards", "topChannelRewards");
-        }
-
         JArray enabledGroups = credits["groupPresent"] as JArray;
         if (enabledGroups != null && enabledGroups.Count == 0)
             RemoveProperties(result, "Groups", "groups");
 
+        RemoveHistoricalNativeCreditsSections(result);
         return result;
+    }
+
+    private static void RemoveHistoricalNativeCreditsSections(JObject credits)
+    {
+        RemoveProperties(credits, "Top", "top", "TopBits", "topBits", "TopChannelRewards", "topChannelRewards");
     }
 
     private JObject TryLoadStreamerBotCreditsSettings()
@@ -9414,7 +9580,7 @@ public class DonConnectWidgetServer
 
     private string DefaultWidgetCreditsLabels()
     {
-        return "Follows=Follows;Cheers=Cheers;Subs=Subs;ReSubs=ReSubs;Gift Subs=Gift Subs;Gift Bombs=Gift Bombs;Raids=Raids;Reward Redemptions=Reward Redemptions;Goal Contributions=Goal Contributions;Game Updates=Game Updates;Pyramids=Pyramids;Hype Trains=Hype Trains;Hype Train Conductors=Hype Train Conductors;Hype Train Contributors=Hype Train Contributors;Editors=Editors;Moderators=Moderators;Subscribers=Subscribers;VIPs=VIPs;Users=Users;Groups=Groups;All Bits=All Bits;Month Bits=Month Bits;Week Bits=Week Bits;Channel Rewards=Channel Rewards;Custom=Custom;Donations=Donations";
+        return "Follows=Follows;Cheers=Cheers;Subs=Subs;ReSubs=ReSubs;Gift Subs=Gift Subs;Gift Bombs=Gift Bombs;Raids=Raids;Reward Redemptions=Reward Redemptions;Goal Contributions=Goal Contributions;Game Updates=Game Updates;Pyramids=Pyramids;Hype Trains=Hype Trains;Hype Train Conductors=Hype Train Conductors;Hype Train Contributors=Hype Train Contributors;Editors=Editors;Moderators=Moderators;Subscribers=Subscribers;VIPs=VIPs;Users=Users;Groups=Groups;Custom=Custom;Donations=Donations";
     }
 
     private JObject DefaultContentFilterSettings()
@@ -9879,7 +10045,7 @@ public class DonConnectWidgetServer
             }
 
             decimal amount;
-            if (!decimal.TryParse(JsonText(item, "amount", "0"), NumberStyles.Any, CultureInfo.InvariantCulture, out amount))
+            if (!DonConnectNumbers.TryParseDecimal(JsonText(item, "amount", "0"), out amount))
                 amount = 0;
             row["amount"] = JsonDecimal(row, "amount", 0) + amount;
             AddUniqueText((JArray)row["platforms"], platform);
@@ -9990,8 +10156,6 @@ public class DonConnectWidgetServer
         var result = new JObject();
         var events = new JObject();
         var users = new JObject();
-        var topBits = new JObject();
-
         events["Follows"] = SampleNativeCreditsItems(
             SampleNativeCredit("NewFollower"),
             SampleNativeCredit("AnotherFollower"));
@@ -10014,16 +10178,8 @@ public class DonConnectWidgetServer
         users["VIPs"] = SampleNativeCreditsItems(
             SampleNativeCredit("VeryImportantViewer"));
 
-        topBits["All"] = SampleNativeCreditsItems(
-            SampleNativeCredit("TopCheerer", "bits", "2500"));
-        topBits["Month"] = SampleNativeCreditsItems(
-            SampleNativeCredit("MonthlyCheerer", "bits", "1200"));
-        topBits["Week"] = SampleNativeCreditsItems(
-            SampleNativeCredit("WeeklyCheerer", "bits", "650"));
-
         result["Events"] = events;
         result["Users"] = users;
-        result["TopBits"] = topBits;
         return result;
     }
 
@@ -10141,11 +10297,10 @@ public class DonConnectWidgetServer
 
     private double JsonDouble(JObject json, string name, double fallback)
     {
-        double value;
+        decimal value;
         if (json == null || json[name] == null)
             return fallback;
-        string raw = json[name].ToString().Trim().Replace(',', '.');
-        return double.TryParse(raw, NumberStyles.Any, CultureInfo.InvariantCulture, out value) ? value : fallback;
+        return DonConnectNumbers.TryParseDecimal(json[name].ToString(), out value) ? (double)value : fallback;
     }
 
     private decimal JsonDecimal(JObject json, string name, decimal fallback)
@@ -10153,8 +10308,7 @@ public class DonConnectWidgetServer
         decimal value;
         if (json == null || json[name] == null)
             return fallback;
-        string raw = json[name].ToString().Trim().Replace(',', '.');
-        return decimal.TryParse(raw, NumberStyles.Any, CultureInfo.InvariantCulture, out value) ? value : fallback;
+        return DonConnectNumbers.TryParseDecimal(json[name].ToString(), out value) ? value : fallback;
     }
 
     private bool JsonBool(JObject json, string name, bool fallback)
@@ -10184,7 +10338,7 @@ public class DonConnectWidgetServer
     private decimal DecimalSetting(string key, decimal fallback)
     {
         decimal value;
-        return decimal.TryParse(BridgeSettings.Get(key, fallback.ToString(CultureInfo.InvariantCulture)), NumberStyles.Any, CultureInfo.InvariantCulture, out value) ? value : fallback;
+        return DonConnectNumbers.TryParseDecimal(BridgeSettings.Get(key, fallback.ToString(CultureInfo.InvariantCulture)), out value) ? value : fallback;
     }
 
     private DateTime DateSetting(string key, DateTime fallback)
@@ -10470,6 +10624,7 @@ public class DonConnectWidgetServer
     .hint.warning { border-color:#f0c7bd; background:#fff7f5; color:#9f2d20; }
     .row { display:flex; flex-wrap:wrap; gap:8px; align-items:center; }
     button, .link { display:inline-flex; align-items:center; justify-content:center; border:1px solid #b9c4cf; border-radius:7px; padding:8px 11px; background:#fff; color:#17202a; font:inherit; font-weight:800; text-decoration:none; cursor:pointer; }
+    button:disabled { opacity:.55; cursor:not-allowed; }
     button.primary { background:#1f7a4d; border-color:#1f7a4d; color:#fff; }
     .saved { color:#1f7a4d; font-size:12px; font-weight:800; min-height:17px; }
     .footer { position:fixed; left:0; right:0; bottom:0; display:flex; align-items:center; justify-content:center; gap:12px; padding:12px; border-top:1px solid #d9e0e7; background:rgba(255,255,255,.96); }
@@ -10497,6 +10652,9 @@ public class DonConnectWidgetServer
   <script>
     const cards = Array.from(document.querySelectorAll('[data-provider]'));
     const statusEl = document.getElementById('status');
+    const saveButton = document.getElementById('save');
+    let providerStateLoaded = false;
+    if (saveButton) saveButton.disabled = true;
     const providerFees = {
       donationalerts:{ in:'Ввод: карты EUR/USD 12%, после 10 000 EUR за прошлый месяц 9%; BRL 14%/12%. Для CIS условия отдельные.', out:'Вывод: карты EUR/USD 1 EUR/USD; доступные методы зависят от региона.', url:'https://www.donationalerts.com/terms-of-service/payments' },
       donatepayru:{ in:'Ввод: базово 9% для новых аккаунтов; по отдельным методам в таблице до 10%, скидки зависят от аккаунта.', out:'Вывод: карта/МИР 2%, мин. 28 ₽; СБП 2%; FK Wallet 0%; USDT 7% + комиссия сети.', url:'https://donatepay.ru/tariffs' },
@@ -10516,14 +10674,14 @@ public class DonConnectWidgetServer
     function escapeAttr(value) { return escapeHtml(value); }
     function cleanDiagnostic(value) { const text = String(value || '').trim(); return !text || /^(none|n\/a)$/i.test(text) ? '' : text; }
     function renderFees() { cards.forEach(card => { const data = providerFees[card.dataset.provider]; if (!data || card.querySelector('[data-fees]')) return; const host = card.querySelector('.provider-body > div:first-child'); if (!host) return; const box = document.createElement('div'); box.className = 'fees'; box.dataset.fees = 'true'; box.innerHTML = '<b>Комиссии</b><span>Ввод: ' + escapeHtml(data.in.replace(/^Ввод:\\s*/i, '')) + '</span><span>Вывод: ' + escapeHtml(data.out.replace(/^Вывод:\\s*/i, '')) + '</span>' + (data.url ? '<a href=""' + escapeAttr(data.url) + '"" target=""_blank"" rel=""noreferrer"">Проверить актуальные условия</a>' : ''); host.appendChild(box); }); }
-    function health(item) { const connection = cleanDiagnostic(item.connection).toLowerCase(); const error = cleanDiagnostic(item.error); if (!item.enabled) return { title:'Отключено', detail:'Доступно. Площадка отключена.', css:'' }; if (error) return { title:'Отключено', detail:'Доступно. Ошибка подключения: ' + error, css:'error' }; if (connection === 'connected') return { title:'Подключено', detail:'Доступно. Соединение активно.', css:'connected' }; if (connection === 'connecting') return { title:'Отключено', detail:'Доступно. Выполняется подключение...', css:'' }; return { title:'Отключено', detail:'Доступно. Соединение сейчас не подтверждено' + (connection ? ': ' + connection : '.'), css:'' }; }
+    function health(item) { const connection = cleanDiagnostic(item.connection).toLowerCase(); const error = cleanDiagnostic(item.error); if (!item.enabled) return { title:'Отключено', detail:'Доступно. Площадка отключена.', css:'' }; if (connection === 'connected') return { title:'Подключено', detail:'Доступно. Соединение активно.', css:'connected' }; if (error) return { title:'Включено, ошибка', detail:'Площадка включена, но сейчас не подключилась: ' + error, css:'error' }; if (connection === 'connecting') return { title:'Включено, проверка', detail:'Площадка включена. Выполняется подключение...', css:'' }; return { title:'Включено, нет связи', detail:'Площадка включена. Соединение сейчас не подтверждено' + (connection ? ': ' + connection : '.'), css:'' }; }
     function donationAlertsInfo() { const card = document.querySelector('[data-provider=donationalerts]'); const state = currentProviderState.donationalerts || {}; const modeInput = card ? card.querySelector('[data-field=authMode]') : null; const idInput = card ? card.querySelector('[data-field=clientId]') : null; const secretInput = card ? card.querySelector('[data-field=clientSecret]') : null; const mode = modeInput ? (modeInput.value || state.authMode || 'own') : (state.authMode || 'own'); const hasClientId = !!(idInput && idInput.value.trim()) || state.clientIdSaved === true; const hasClientSecret = !!(secretInput && secretInput.value.trim()) || state.clientSecretSaved === true; return { card, mode, ready:hasClientId && hasClientSecret }; }
     function updateDonationAlertsHelp(forceWarning) { const help = document.querySelector('[data-da-help]'); if (!help) return; const info = donationAlertsInfo(); help.className = 'hint' + ((forceWarning || !info.ready) ? ' warning' : ''); help.textContent = info.ready ? 'Ключи своего приложения готовы. Нажмите «Сохранить подключения» или сразу «Авторизовать DonationAlerts».' : 'Сначала создайте приложение DonationAlerts, укажите Redirect URL http://127.0.0.1:8597/donconnect/donationalerts/callback/, затем вставьте Client ID и Client Secret сюда.'; }
-    function applyState(state, refreshInputs) { currentProviderState = state || {}; cards.forEach(card => { const key = card.dataset.provider; const item = state && state[key] || {}; const enabled = card.querySelector('[data-enabled]'); if (enabled && refreshInputs !== false) enabled.checked = item.enabled === true; const saved = Object.keys(item).filter(name => name.endsWith('Saved') && item[name] === true).length; const node = card.querySelector('[data-saved]'); if (node) node.textContent = saved ? 'Настройки сохранены' : 'Токен или настройки ещё не сохранены'; const stateView = health(item); const badge = card.querySelector('[data-health]'); if (badge) { badge.textContent = stateView.title; badge.className = 'health ' + stateView.css; } const detail = card.querySelector('[data-health-detail]'); if (detail) detail.textContent = stateView.detail; if (refreshInputs !== false) card.querySelectorAll('[data-field]').forEach(input => { const field = input.dataset.field; if (input.tagName === 'SELECT') { input.value = item[field] || input.dataset.default || input.value || ''; return; } const flag = field + 'Saved'; input.value = ''; input.placeholder = item[flag] ? 'Сохранено, оставьте пустым без изменений' : 'Вставьте значение'; }); }); updateDonationAlertsHelp(false); }
-    function payload() { const providers = {}; cards.forEach(card => { const item = { enabled:card.querySelector('[data-enabled]').checked }; card.querySelectorAll('[data-field]').forEach(input => { const value = input.value.trim(); if (value) item[input.dataset.field] = value; }); providers[card.dataset.provider] = item; }); return { providers }; }
-    async function load(refreshInputs) { try { applyState(await json('/donconnect/api/provider-settings', { cache:'no-store' }), refreshInputs); } catch (error) { statusEl.textContent = error.message; } }
-    document.getElementById('save').addEventListener('click', async () => { try { statusEl.textContent = 'Сохраняю и переподключаю площадки...'; applyState(await json('/donconnect/api/provider-settings', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload()) }), true); statusEl.textContent = 'Подключения сохранены'; setTimeout(() => load(false), 1500); } catch (error) { statusEl.textContent = error.message; } });
-    document.getElementById('authorizeDa').addEventListener('click', async () => { try { const info = donationAlertsInfo(); if (!info.ready) { if (info.card) info.card.open = true; updateDonationAlertsHelp(true); statusEl.textContent = 'Сначала создайте приложение DonationAlerts и вставьте Client ID + Client Secret.'; return; } statusEl.textContent = 'Сохраняю DonationAlerts и открываю авторизацию...'; applyState(await json('/donconnect/api/provider-settings', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload()) }), true); statusEl.textContent = 'Завершите авторизацию DonationAlerts в открывшемся окне...'; const result = await json('/donconnect/api/provider-authorize-donationalerts', { method:'POST', headers:{'Content-Type':'application/json'}, body:'{}' }); applyState(result, true); statusEl.textContent = result.authorized ? 'DonationAlerts подключен' : 'Авторизация DonationAlerts не завершена'; } catch (error) { statusEl.textContent = error.message; } });
+    function applyState(state, refreshInputs) { currentProviderState = state || {}; providerStateLoaded = true; if (saveButton) saveButton.disabled = false; cards.forEach(card => { const key = card.dataset.provider; const item = state && state[key] || {}; const enabled = card.querySelector('[data-enabled]'); if (enabled && refreshInputs !== false) enabled.checked = item.enabled === true; const saved = Object.keys(item).filter(name => name.endsWith('Saved') && item[name] === true).length; const node = card.querySelector('[data-saved]'); if (node) node.textContent = saved ? 'Настройки сохранены' : 'Токен или настройки ещё не сохранены'; const stateView = health(item); const badge = card.querySelector('[data-health]'); if (badge) { badge.textContent = stateView.title; badge.className = 'health ' + stateView.css; } const detail = card.querySelector('[data-health-detail]'); if (detail) detail.textContent = stateView.detail; if (refreshInputs !== false) card.querySelectorAll('[data-field]').forEach(input => { const field = input.dataset.field; if (input.tagName === 'SELECT') { input.value = item[field] || input.dataset.default || input.value || ''; return; } const flag = field + 'Saved'; input.value = ''; input.placeholder = item[flag] ? 'Сохранено, оставьте пустым без изменений' : 'Вставьте значение'; }); }); updateDonationAlertsHelp(false); }
+    function payload() { if (!providerStateLoaded) throw new Error('Сначала дождитесь загрузки текущих подключений.'); const providers = {}; cards.forEach(card => { const item = {}; const enabled = card.querySelector('[data-enabled]'); if (enabled) item.enabled = enabled.checked; card.querySelectorAll('[data-field]').forEach(input => { const value = input.value.trim(); if (value) item[input.dataset.field] = value; }); providers[card.dataset.provider] = item; }); return { providers }; }
+    async function load(refreshInputs) { try { applyState(await json('/donconnect/api/provider-settings', { cache:'no-store' }), refreshInputs); } catch (error) { if (!providerStateLoaded && saveButton) saveButton.disabled = true; statusEl.textContent = (providerStateLoaded ? '' : 'Не удалось загрузить текущие подключения: ') + error.message; } }
+    saveButton.addEventListener('click', async () => { if (!providerStateLoaded) { statusEl.textContent = 'Сначала дождитесь загрузки текущих подключений.'; return; } try { saveButton.disabled = true; statusEl.textContent = 'Сохраняю и переподключаю площадки...'; applyState(await json('/donconnect/api/provider-settings', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload()) }), true); statusEl.textContent = 'Подключения сохранены'; setTimeout(() => load(false), 1500); } catch (error) { statusEl.textContent = error.message; } finally { saveButton.disabled = !providerStateLoaded; } });
+    document.getElementById('authorizeDa').addEventListener('click', async () => { try { if (!providerStateLoaded) { statusEl.textContent = 'Сначала дождитесь загрузки текущих подключений.'; return; } const info = donationAlertsInfo(); if (!info.ready) { if (info.card) info.card.open = true; updateDonationAlertsHelp(true); statusEl.textContent = 'Сначала создайте приложение DonationAlerts и вставьте Client ID + Client Secret.'; return; } statusEl.textContent = 'Сохраняю DonationAlerts и открываю авторизацию...'; applyState(await json('/donconnect/api/provider-settings', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload()) }), true); statusEl.textContent = 'Завершите авторизацию DonationAlerts в открывшемся окне...'; const result = await json('/donconnect/api/provider-authorize-donationalerts', { method:'POST', headers:{'Content-Type':'application/json'}, body:'{}' }); applyState(result, true); statusEl.textContent = result.authorized ? 'DonationAlerts подключен' : 'Авторизация DonationAlerts не завершена'; } catch (error) { statusEl.textContent = error.message; } });
     document.querySelectorAll('[data-provider=donationalerts] [data-field]').forEach(input => input.addEventListener('input', () => updateDonationAlertsHelp(false)));
     renderFees(); load(true); setInterval(() => load(false), 5000);
   </script>
@@ -10634,7 +10792,7 @@ public class DonConnectWidgetServer
   </style>
 </head>
 <body>
-  <header><div class=""brand-title""><h1>DonConnect Editors</h1><span class=""version-badge"">0.13.0-beta.3.15</span></div><div class=""header-actions""><a class=""header-link"" id=""providersLink"" href=""/donconnect/providers"">Providers</a><label class=""language""><span id=""languageLabel"">Language</span><select id=""languageSelect""><option value=""en"">English</option><option value=""ru"">&#1056;&#1091;&#1089;&#1089;&#1082;&#1080;&#1081;</option><option value=""uk"">&#1059;&#1082;&#1088;&#1072;&#1111;&#1085;&#1089;&#1100;&#1082;&#1072;</option></select></label></div></header>  <main>
+  <header><div class=""brand-title""><h1>DonConnect Editors</h1><span class=""version-badge"">0.13.0-beta.3.16</span></div><div class=""header-actions""><a class=""header-link"" id=""providersLink"" href=""/donconnect/providers"">Providers</a><label class=""language""><span id=""languageLabel"">Language</span><select id=""languageSelect""><option value=""en"">English</option><option value=""ru"">&#1056;&#1091;&#1089;&#1089;&#1082;&#1080;&#1081;</option><option value=""uk"">&#1059;&#1082;&#1088;&#1072;&#1111;&#1085;&#1089;&#1100;&#1082;&#1072;</option></select></label></div></header>  <main>
     <section class=""controls"">
       <nav class=""tabs""><button class=""tab active"" data-tab=""donation"">Donation</button><button class=""tab"" data-tab=""goal"">Goal</button><button class=""tab"" data-tab=""timer"">Timer</button><button class=""tab"" data-tab=""credits"">Credits</button><button class=""tab"" data-tab=""leaderboard"">Leaderboard</button><button class=""tab"" data-tab=""filter"">Blocked</button><button class=""tab"" data-tab=""history"">OBS Dock</button></nav>
 
@@ -12208,7 +12366,7 @@ public class DonConnectWidgetServer
     function render() { const sections = state && state.native ? nativeSections(state.native) : []; const donations = state && Array.isArray(state.items) ? state.items.map(donconnectItem).filter(Boolean) : []; const donationTitle = (settings && settings.SectionTitle) || 'Donations'; if (donations.length && !hasDonationSection(sections, donationTitle)) sections.push({ title:donationTitle, items:donations, kind:'donconnect' }); const count = sections.reduce((sum, item) => sum + item.items.length, 0); const chars = sections.reduce((sum, group) => sum + group.items.reduce((itemSum, item) => itemSum + String(displayName(item)).length + String(item.message || '').length, 0), 0); const body = sections.length ? sections.map(section).join('') : '<p class=""empty"">No credits yet</p>'; const title = settings && Object.prototype.hasOwnProperty.call(settings, 'Title') ? settings.Title : 'Thanks for watching'; const subtitle = settings && Object.prototype.hasOwnProperty.call(settings, 'Subtitle') ? settings.Subtitle : 'Today with us'; const outro = settings && Object.prototype.hasOwnProperty.call(settings, 'Outro') ? settings.Outro : 'See you next stream'; const html = [`<header class=""intro""><h1>${escapeHtml(title)}</h1><p>${escapeHtml(subtitle)}</p></header>`, body, `<footer class=""outro"">${escapeHtml(outro)}</footer>`].join(''); const el = document.getElementById('credits'); const changed = html !== lastMarkup; const progress = changed ? rollProgress() : 0; if (changed) { el.innerHTML = html; lastMarkup = html; } setRollDuration(creditsDuration(sections, count, chars)); if (changed) applyRollDelay(progress); el.classList.toggle('paused', paused); }
     function creditsDuration(sections, count, chars) { const speed = Math.max(10, Math.min(600, Number(settings && settings.DurationSeconds || parseDuration(settings && settings.Duration, 180) || 180))); const el = document.getElementById('credits'); const distance = Math.max(window.innerHeight * 1.8, (el ? el.scrollHeight : 0) + window.innerHeight * 1.1); if (settings && settings.LockDuration === true) return Math.max(8, Math.min(900, distance / speed)); const base = Math.max(8, Math.min(180, 4800 / speed)); const complexity = Math.min(28, sections.length * 1.5 + count * .35 + chars * .002); return Math.max(8, Math.min(220, base + complexity)); }
     function section(group) { const items = group.items || []; if (!items.length) return ''; const title = group.title || 'Credits'; const isDonConnect = group.kind === 'donconnect'; const showNames = !isDonConnect || !settings || settings.ShowNames !== false; return '<section class=""section""><h2 style=""font-family:' + escapeHtml(sectionFont(title)) + '"">' + escapeHtml(sectionLabel(title)) + '</h2><ul class=""names"">' + items.map(item => { const details = detail(item, isDonConnect); const name = showNames ? escapeHtml(displayName(item) || 'Anonymous') : ''; return `<li>${name}${details ? `<span class=""detail"">${escapeHtml(details)}</span>` : ''}</li>`; }).join('') + '</ul></section>'; }
-    function nativeSections(data) { const result = []; const events = data.Events || data.events || {}; const users = data.User || data.Users || data.user || data.users || {}; const hype = data.HypeTrain || data.hypeTrain || {}; const top = data.Top || data.top || {}; addNativeSection(result, 'Follows', firstArray(events.Follows, events.follows)); addNativeSection(result, 'Cheers', firstArray(events.Cheers, events.cheers)); addNativeSection(result, 'Subs', firstArray(events.Subs, events.subs)); addNativeSection(result, 'ReSubs', firstArray(events.ReSubs, events.ReSub, events.resubs, events.reSubs)); addNativeSection(result, 'Gift Subs', firstArray(events.GiftSubs, events.giftsubs, events.giftSubs)); addNativeSection(result, 'Gift Bombs', firstArray(events.GiftBombs, events.giftbombs, events.giftBombs)); addNativeSection(result, 'Raids', firstArray(events.Raided, events.Raids, events.raided, events.raids)); addNativeSection(result, 'Reward Redemptions', firstArray(events.RewardRedemptions, events.rewardredemptions, events.rewardRedemptions)); addNativeSection(result, 'Goal Contributions', firstArray(events.GoalContributions, events.goalcontributions, events.goalContributions)); addNativeSection(result, 'Game Updates', firstArray(events.GameUpdates, events.gameupdates, events.gameUpdates)); addNativeSection(result, 'Pyramids', firstArray(events.Pyramids, events.pyramids)); addNativeSection(result, 'Hype Trains', firstArray(events.HypeTrains, events.hypetrains, events.hypeTrains)); addNativeSection(result, 'Hype Train Conductors', firstArray(data.HypeTrainConductor, data.hypeTrainConductors, hype.Conductors, hype.conductors)); addNativeSection(result, 'Hype Train Contributors', firstArray(data.HypeTrainContributors, data.hypeTrainContributors, hype.Contributors, hype.contributors)); addNativeSection(result, 'Editors', firstArray(users.Editors, users.editors)); addNativeSection(result, 'Moderators', firstArray(users.Moderator, users.Moderators, users.moderator, users.moderators)); addNativeSection(result, 'Subscribers', firstArray(users.Subscriber, users.Subscribers, users.subscriber, users.subscribers)); addNativeSection(result, 'VIPs', firstArray(users.VIPs, users.Vips, users.vips)); addNativeSection(result, 'Users', firstArray(users.Users, users.users, users.regulars)); addNativeObjectSections(result, data.Groups || data.groups, 'Groups'); addNativeSection(result, 'All Bits', firstArray(data.TopBits && data.TopBits.All, top.allBits, top.AllBits)); addNativeSection(result, 'Month Bits', firstArray(data.TopBits && data.TopBits.Month, top.monthBits, top.MonthBits)); addNativeSection(result, 'Week Bits', firstArray(data.TopBits && data.TopBits.Week, top.weekBits, top.WeekBits)); addNativeSection(result, 'Channel Rewards', firstArray(data.TopChannelRewards, top.channelRewards, top.ChannelRewards)); addNativeObjectSections(result, data.Custom || data.custom, 'Custom'); return result; }
+    function nativeSections(data) { const result = []; const events = data.Events || data.events || {}; const users = data.User || data.Users || data.user || data.users || {}; const hype = data.HypeTrain || data.hypeTrain || {}; addNativeSection(result, 'Follows', firstArray(events.Follows, events.follows)); addNativeSection(result, 'Cheers', firstArray(events.Cheers, events.cheers)); addNativeSection(result, 'Subs', firstArray(events.Subs, events.subs)); addNativeSection(result, 'ReSubs', firstArray(events.ReSubs, events.ReSub, events.resubs, events.reSubs)); addNativeSection(result, 'Gift Subs', firstArray(events.GiftSubs, events.giftsubs, events.giftSubs)); addNativeSection(result, 'Gift Bombs', firstArray(events.GiftBombs, events.giftbombs, events.giftBombs)); addNativeSection(result, 'Raids', firstArray(events.Raided, events.Raids, events.raided, events.raids)); addNativeSection(result, 'Reward Redemptions', firstArray(events.RewardRedemptions, events.rewardredemptions, events.rewardRedemptions)); addNativeSection(result, 'Goal Contributions', firstArray(events.GoalContributions, events.goalcontributions, events.goalContributions)); addNativeSection(result, 'Game Updates', firstArray(events.GameUpdates, events.gameupdates, events.gameUpdates)); addNativeSection(result, 'Pyramids', firstArray(events.Pyramids, events.pyramids)); addNativeSection(result, 'Hype Trains', firstArray(events.HypeTrains, events.hypetrains, events.hypeTrains)); addNativeSection(result, 'Hype Train Conductors', firstArray(data.HypeTrainConductor, data.hypeTrainConductors, hype.Conductors, hype.conductors)); addNativeSection(result, 'Hype Train Contributors', firstArray(data.HypeTrainContributors, data.hypeTrainContributors, hype.Contributors, hype.contributors)); addNativeSection(result, 'Editors', firstArray(users.Editors, users.editors)); addNativeSection(result, 'Moderators', firstArray(users.Moderator, users.Moderators, users.moderator, users.moderators)); addNativeSection(result, 'Subscribers', firstArray(users.Subscriber, users.Subscribers, users.subscriber, users.subscribers)); addNativeSection(result, 'VIPs', firstArray(users.VIPs, users.Vips, users.vips)); addNativeSection(result, 'Users', firstArray(users.Users, users.users, users.regulars)); addNativeObjectSections(result, data.Groups || data.groups, 'Groups'); addNativeObjectSections(result, data.Custom || data.custom, 'Custom'); return result; }
     function hasDonationSection(sections, preferredTitle) { const titles = new Set([preferredTitle, 'Donations', 'Donation', 'DonConnect donations', 'Донаты', 'Донаты DonConnect', 'Донати', 'Донати DonConnect'].map(normalizeTitle)); return sections.some(group => titles.has(normalizeTitle(group.title))); }
     function normalizeTitle(value) { return String(value || '').trim().toLowerCase().replace(/\s+/g, ' '); }
     function parseDuration(value, fallback) { const match = String(value || '').match(/[\d.]+/); return match ? Number(match[0]) : fallback; }
