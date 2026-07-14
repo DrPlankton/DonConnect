@@ -33,9 +33,10 @@ DonConnect is a Streamer.bot extension for receiving donations from several serv
 2. Find the action `DonConnect - Подключение площадок`.
 3. Right-click its **Command Trigger** and choose **Test Trigger**.
 4. The unified provider connection page will open in your browser.
-5. For DonationAlerts, click **Создать приложение**, set the Redirect URL to http://127.0.0.1:8597/donconnect/donationalerts/callback/, paste your Client ID and Client Secret into DonConnect, then authorize.
-6. Paste tokens or API keys for other providers and click **Сохранить подключения**.
-7. Return to Streamer.bot and run `DonConnect - Widget Editor`.
+5. For DonationAlerts, follow the four large steps in its card: copy the Redirect URL, create an app, paste Client ID and Client Secret, then authorize.
+6. For Streamlabs, create an OAuth app, use `http://127.0.0.1:8598/donconnect/streamlabs/callback/`, whitelist your account while the app is unapproved, paste Client ID and Client Secret, then authorize.
+7. Other provider cards now have their own Save and Reset buttons. The footer button still saves all providers together.
+8. Return to Streamer.bot and run `DonConnect - Widget Editor`.
 
 Provider rows are collapsible. Each header shows the current connection status, while diagnostic errors are displayed inside the row. The widget editor also has a **Connect providers** shortcut back to this page.
 
@@ -103,6 +104,7 @@ Use the editor button to copy the current widget URL, or paste one of these URLs
 ```text
 Donation alert:  http://127.0.0.1:3987/donconnect/widget
 Goal:            http://127.0.0.1:3987/donconnect/goal
+Goal milestones: http://127.0.0.1:3987/donconnect/milestones
 Timer:           http://127.0.0.1:3987/donconnect/timer
 Credits:         http://127.0.0.1:3987/donconnect/credits
 Leaderboard:     http://127.0.0.1:3987/donconnect/leaderboard
@@ -114,6 +116,7 @@ Recommended OBS Browser Source sizes:
 ```text
 Donation alert:  1280 x 720
 Goal:            1280 x 520
+Goal milestones: 1280 x 620
 Timer:           1280 x 420
 Credits:         1920 x 1080
 Leaderboard:     1280 x 720
@@ -126,6 +129,7 @@ OBS dock panel:  OBS custom browser dock
 - Direct editing for alert, goal, and timer elements: move, eight-handle resize, rotation, per-element reset, optional grid, and center guides without snapping.
 - Donation alert widget with media library, custom tests, replay history, text-to-speech, and blacklist filtering.
 - Goal widget with presets, horizontal/vertical progress, image-fill modes, provider labels, last donor settings, and detailed layout controls.
+- Separate goal-milestones widget with up to 10 stages, automatic completed states, a segmented progress view, a checklist view, and its own OBS URL.
 - Timer widget with presets, count-up mode, donation-to-time conversion, and manual test amount.
 - Credits widget with Streamer.bot credits data, pause button, presets, and live style editing; section visibility follows Streamer.bot Credits settings.
 - Leaderboard widget with presets, editable entries, blacklist filtering, and recent donation history.
@@ -141,7 +145,7 @@ On startup, DonConnect checks:
 https://raw.githubusercontent.com/DrPlankton/DonConnect/main/version.json
 ```
 
-If the installed version is older, DonConnect sends one short chat message with the new version and download link. It does not upload tokens, settings, donation messages, or personal data.
+If the installed version is older, Streamer.bot startup shows a dedicated popup with the version, short release notes, and `Download now` / `Cancel` buttons. Downloading opens the matching GitHub release page. Nothing is posted to chat, and no popup is shown when the installed version is current. DonConnect does not upload tokens, settings, donation messages, or personal data.
 
 ## Duplicate Donation Warning
 
@@ -190,6 +194,8 @@ If the editor does not open, run `DonConnect - Widget Editor` again and check th
 
 If port `3987` is busy, close the other local process using that port or restart Streamer.bot.
 
-If OBS does not update, make sure Streamer.bot is running, the widget editor action was started once, and the OBS Browser Source URL starts with `http://127.0.0.1:3987/donconnect/`.
+DonConnect automatically starts its local server and enabled providers with Streamer.bot. Opening the editor before every stream is not required.
+
+If OBS does not update after Streamer.bot starts, make sure the `DonConnect - Auto Start` action and its `Streamer.bot Started` trigger are enabled, and verify that the OBS Browser Source URL starts with `http://127.0.0.1:3987/donconnect/`.
 
 If a provider does not connect, run the DonConnect diagnostics action and check whether the provider is enabled and connected.

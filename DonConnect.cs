@@ -11,12 +11,13 @@ using System.Threading;
 using System.Threading.Tasks;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
+using Streamer.bot.Plugin.Interface;
 
 public class CPHInline
 {
     private static DonationBridgeRuntime Runtime;
     private static readonly object GlobalDedupeLock = new object();
-    private const string CurrentVersion = "0.13.0-beta.3.16";
+    private const string CurrentVersion = "0.13.0-beta.3.19";
     private const string UpdateFeedUrl = "https://raw.githubusercontent.com/DrPlankton/DonConnect/main/version.json";
 
     public void Init()
@@ -184,9 +185,10 @@ public class CPHInline
         }
 
         Runtime.Settings.Set("streamlabs.token", token.Trim(), true);
+        Runtime.Settings.Set("streamlabs.accessToken", token.Trim(), true);
         Runtime.Settings.Set("streamlabs.lastDonationId", "", true);
         Runtime.Settings.Set("streamlabs.enabled", "true", true);
-        Runtime.Logger.Info("Streamlabs token сохранен. Реальный адаптер будет включен после добавления актуальной схемы API.");
+        Runtime.Logger.Info("Streamlabs access token сохранен. Запускаю проверку API v2.");
         Runtime.Start();
         return true;
     }
@@ -570,6 +572,23 @@ public class CPHInline
         return ok;
     }
 
+    public bool AutoStart()
+    {
+        try
+        {
+            EnsureRuntime();
+            Runtime.Logger.Info("DonConnect automatic startup requested by Streamer.bot.");
+            Runtime.StartFromInit();
+            Runtime.CheckForUpdatesAsync();
+            return true;
+        }
+        catch (Exception ex)
+        {
+            ReportActionError("automatic startup failed", ex);
+            return false;
+        }
+    }
+
     public bool StopBridge()
     {
         EnsureRuntime();
@@ -758,6 +777,7 @@ public class CPHInline
         private readonly IInlineInvokeProxy CPH;
         private Dictionary<string, object> Args;
         private readonly List<IDonationProvider> Providers = new List<IDonationProvider>();
+        private readonly object ProviderLifecycleLock = new object();
         private readonly DonationDeduplicator Deduplicator = new DonationDeduplicator(300);
         private readonly string InstanceId = Guid.NewGuid().ToString("N");
         private CancellationTokenSource RuntimeLeaseCancellation;
@@ -765,6 +785,8 @@ public class CPHInline
         private int WidgetServerWatchdogStarted;
         private int WidgetServerStartupRetryRunning;
         private int StreamSessionResetRetryRunning;
+        private int UpdateCheckRunning;
+        private int UpdateCheckCompleted;
 
         public BridgeSettings Settings { get; private set; }
         public BridgeLogger Logger { get; private set; }
@@ -813,12 +835,30 @@ public class CPHInline
 
         public void CheckForUpdatesAsync()
         {
+            if (Interlocked.CompareExchange(ref UpdateCheckCompleted, 0, 0) == 1)
+                return;
+            if (Interlocked.Exchange(ref UpdateCheckRunning, 1) == 1)
+                return;
+
             try
             {
-                Task.Run(delegate { CheckForUpdates(); });
+                Task.Run(delegate
+                {
+                    try
+                    {
+                        CheckForUpdates();
+                    }
+                    finally
+                    {
+                        Interlocked.Exchange(ref UpdateCheckCompleted, 1);
+                        Interlocked.Exchange(ref UpdateCheckRunning, 0);
+                    }
+                });
             }
             catch (Exception ex)
             {
+                Interlocked.Exchange(ref UpdateCheckCompleted, 1);
+                Interlocked.Exchange(ref UpdateCheckRunning, 0);
                 Logger.Debug("Update check was not started: " + ex.Message);
             }
         }
@@ -827,14 +867,8 @@ public class CPHInline
         {
             try
             {
-                string lastCheck = Settings.Get("updates.lastCheckUtc", "");
-                DateTime lastCheckUtc;
-                if (DateTime.TryParse(lastCheck, CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal, out lastCheckUtc)
-                    && DateTime.UtcNow - lastCheckUtc.ToUniversalTime() < TimeSpan.FromHours(6))
-                    return;
-
-                Settings.Set("updates.lastCheckUtc", DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture), true);
                 JObject feed = JObject.Parse(DownloadText(UpdateFeedUrl));
+                Settings.Set("updates.lastCheckUtc", DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture), true);
                 string latestVersion = JsonString(feed, "version", "");
                 if (string.IsNullOrWhiteSpace(latestVersion))
                     return;
@@ -842,14 +876,19 @@ public class CPHInline
                 if (CompareVersionNumbers(latestVersion, CurrentVersion) <= 0)
                     return;
 
-                string lastNotified = Settings.Get("updates.lastNotifiedVersion", "");
-                if (latestVersion.Equals(lastNotified, StringComparison.OrdinalIgnoreCase))
-                    return;
-
                 string downloadUrl = JsonString(feed, "downloadUrl", "https://github.com/DrPlankton/DonConnect");
-                CPH.SendMessage("DonConnect: доступна новая версия " + latestVersion + ". Скачать: " + downloadUrl);
-                Settings.Set("updates.lastNotifiedVersion", latestVersion, true);
+                string releaseUrl = JsonString(feed, "releaseUrl", downloadUrl);
+                string releaseName = JsonString(feed, "name", "DonConnect " + latestVersion);
+                string releaseType = JsonString(feed, "releaseType", JsonString(feed, "channel", "release"));
+                string language = CultureInfo.CurrentUICulture.TwoLetterISOLanguageName.ToLowerInvariant();
+                if (language != "ru" && language != "uk")
+                    language = "en";
+                string notesKey = language == "ru" ? "messageRu" : (language == "uk" ? "messageUk" : "messageEn");
+                string notes = JsonString(feed, notesKey, JsonString(feed, "messageEn", ""));
+
                 Logger.Info("Update available: " + latestVersion);
+                if (ShowUpdatePopup(latestVersion, releaseName, releaseType, notes, language))
+                    DonConnectShell.OpenUrl(releaseUrl);
             }
             catch (Exception ex)
             {
@@ -880,8 +919,15 @@ public class CPHInline
 
         private static int CompareVersionNumbers(string left, string right)
         {
-            List<int> a = ExtractVersionNumbers(left);
-            List<int> b = ExtractVersionNumbers(right);
+            string leftCore;
+            string leftPreRelease;
+            string rightCore;
+            string rightPreRelease;
+            SplitVersion(left, out leftCore, out leftPreRelease);
+            SplitVersion(right, out rightCore, out rightPreRelease);
+
+            List<int> a = ExtractVersionNumbers(leftCore);
+            List<int> b = ExtractVersionNumbers(rightCore);
             int count = Math.Max(a.Count, b.Count);
             for (int i = 0; i < count; i++)
             {
@@ -890,7 +936,52 @@ public class CPHInline
                 if (av != bv)
                     return av.CompareTo(bv);
             }
+
+            bool leftIsRelease = string.IsNullOrWhiteSpace(leftPreRelease);
+            bool rightIsRelease = string.IsNullOrWhiteSpace(rightPreRelease);
+            if (leftIsRelease || rightIsRelease)
+                return leftIsRelease == rightIsRelease ? 0 : (leftIsRelease ? 1 : -1);
+
+            string[] leftParts = leftPreRelease.Split(new[] { '.' }, StringSplitOptions.RemoveEmptyEntries);
+            string[] rightParts = rightPreRelease.Split(new[] { '.' }, StringSplitOptions.RemoveEmptyEntries);
+            int partCount = Math.Max(leftParts.Length, rightParts.Length);
+            for (int i = 0; i < partCount; i++)
+            {
+                if (i >= leftParts.Length)
+                    return -1;
+                if (i >= rightParts.Length)
+                    return 1;
+
+                int leftNumber;
+                int rightNumber;
+                bool leftNumeric = int.TryParse(leftParts[i], NumberStyles.Integer, CultureInfo.InvariantCulture, out leftNumber);
+                bool rightNumeric = int.TryParse(rightParts[i], NumberStyles.Integer, CultureInfo.InvariantCulture, out rightNumber);
+                if (leftNumeric && rightNumeric && leftNumber != rightNumber)
+                    return leftNumber.CompareTo(rightNumber);
+                if (leftNumeric != rightNumeric)
+                    return leftNumeric ? -1 : 1;
+
+                int textComparison = string.Compare(leftParts[i], rightParts[i], StringComparison.OrdinalIgnoreCase);
+                if (textComparison != 0)
+                    return textComparison;
+            }
+
             return 0;
+        }
+
+        private static void SplitVersion(string value, out string core, out string preRelease)
+        {
+            string normalized = (value ?? "").Trim();
+            if (normalized.StartsWith("v", StringComparison.OrdinalIgnoreCase))
+                normalized = normalized.Substring(1);
+
+            int buildIndex = normalized.IndexOf('+');
+            if (buildIndex >= 0)
+                normalized = normalized.Substring(0, buildIndex);
+
+            int preReleaseIndex = normalized.IndexOf('-');
+            core = preReleaseIndex < 0 ? normalized : normalized.Substring(0, preReleaseIndex);
+            preRelease = preReleaseIndex < 0 ? "" : normalized.Substring(preReleaseIndex + 1);
         }
 
         private static List<int> ExtractVersionNumbers(string value)
@@ -966,42 +1057,57 @@ public class CPHInline
 
         public void Start(bool force)
         {
-            Stop();
-            if (force)
-                ClearRuntimeLease();
-
-            if (!AcquireRuntimeLease())
-                return;
-
-            Logger.Info("Запуск DonConnect.");
-
-            AddProvider(CreateDonationAlertsProvider());
-            AddProvider(new GenericApiProvider(Settings, Logger));
-            AddProvider(new StreamElementsProvider(Settings, Logger));
-            AddProvider(new StreamlabsProvider(Settings, Logger));
-            AddProvider(new DonatePayProvider(Settings, Logger, "donatepayru", "DonatePay RU", "https://donatepay.ru"));
-            AddProvider(new DonatePayProvider(Settings, Logger, "donatepayeu", "DonatePay EU", "https://donatepay.eu"));
-            AddProvider(new DonateStreamProvider(Settings, Logger));
-            AddProvider(new DeStreamProvider(Settings, Logger));
-            AddProvider(new DonateXProvider(Settings, Logger));
-            AddProvider(new OdaProvider(Settings, Logger));
-            WarnAboutProviderConflicts();
-
-            foreach (var provider in Providers)
+            lock (ProviderLifecycleLock)
             {
-                try
+                if (!force && Providers.Count > 0 && IsRuntimeLeaseActive())
                 {
-                    provider.DonationReceived += HandleDonation;
-                    provider.ConnectAsync().GetAwaiter().GetResult();
+                    Logger.Debug("DonConnect providers are already running; duplicate automatic startup was skipped.");
+                    return;
                 }
-                catch (Exception ex)
+
+                StopProviders();
+                if (force)
+                    ClearRuntimeLease();
+
+                if (!AcquireRuntimeLease())
+                    return;
+
+                Logger.Info("Запуск DonConnect.");
+
+                AddProvider(CreateDonationAlertsProvider());
+                AddProvider(new GenericApiProvider(Settings, Logger));
+                AddProvider(new StreamElementsProvider(Settings, Logger));
+                AddProvider(new StreamlabsProvider(Settings, Logger));
+                AddProvider(new DonatePayProvider(Settings, Logger, "donatepayru", "DonatePay RU", "https://donatepay.ru"));
+                AddProvider(new DonatePayProvider(Settings, Logger, "donatepayeu", "DonatePay EU", "https://donatepay.eu"));
+                AddProvider(new DonateStreamProvider(Settings, Logger));
+                AddProvider(new DeStreamProvider(Settings, Logger));
+                AddProvider(new DonateXProvider(Settings, Logger));
+                AddProvider(new OdaProvider(Settings, Logger));
+                WarnAboutProviderConflicts();
+
+                foreach (var provider in Providers)
                 {
-                    Logger.Warn(provider.ProviderName + ": провайдер не запущен. " + ex.Message);
+                    try
+                    {
+                        provider.DonationReceived += HandleDonation;
+                        provider.ConnectAsync().GetAwaiter().GetResult();
+                    }
+                    catch (Exception ex)
+                    {
+                        Logger.Warn(provider.ProviderName + ": провайдер не запущен. " + ex.Message);
+                    }
                 }
             }
         }
 
         public void Stop()
+        {
+            lock (ProviderLifecycleLock)
+                StopProviders();
+        }
+
+        private void StopProviders()
         {
             foreach (var provider in Providers)
             {
@@ -1047,7 +1153,7 @@ public class CPHInline
         public void StartWidgetServer()
         {
             if (WidgetServer == null)
-                WidgetServer = new DonConnectWidgetServer(Settings, Logger, HandleDonation, ConvertAmountForWidget, AuthorizeDonationAlerts, delegate { Start(true); });
+                WidgetServer = new DonConnectWidgetServer(Settings, Logger, HandleDonation, ConvertAmountForWidget, AuthorizeDonationAlerts, AuthorizeStreamlabs, delegate { Start(true); });
 
             if (WidgetServer.IsRunning && !WidgetServer.IsResponsive(900))
             {
@@ -1307,8 +1413,8 @@ public class CPHInline
 
         private bool AcquireRuntimeLease()
         {
-            string owner = Settings.Get("runtime.owner", "");
-            string rawUntil = Settings.Get("runtime.lockUntil", "");
+            string owner = GetRuntimeLeaseValue("owner");
+            string rawUntil = GetRuntimeLeaseValue("lockUntil");
             DateTime lockUntil;
             bool hasActiveOwner = DateTime.TryParse(rawUntil, null, DateTimeStyles.RoundtripKind, out lockUntil)
                 && lockUntil.ToUniversalTime() > DateTime.UtcNow
@@ -1321,7 +1427,7 @@ public class CPHInline
                 return false;
             }
 
-            Settings.Set("runtime.owner", InstanceId, true);
+            SetRuntimeLeaseValue("owner", InstanceId);
             RefreshRuntimeLease();
 
             RuntimeLeaseCancellation = new CancellationTokenSource();
@@ -1351,13 +1457,13 @@ public class CPHInline
 
         private void ClearRuntimeLease()
         {
-            Settings.Set("runtime.owner", "", true);
-            Settings.Set("runtime.lockUntil", "", true);
+            SetRuntimeLeaseValue("owner", "");
+            SetRuntimeLeaseValue("lockUntil", "");
         }
 
         private void RefreshRuntimeLease()
         {
-            Settings.Set("runtime.lockUntil", DateTime.UtcNow.AddSeconds(45).ToString("o"), true);
+            SetRuntimeLeaseValue("lockUntil", DateTime.UtcNow.AddSeconds(45).ToString("o"));
         }
 
         private void ReleaseRuntimeLease()
@@ -1369,12 +1475,29 @@ public class CPHInline
             }
             catch { }
 
-            string owner = Settings.Get("runtime.owner", "");
+            string owner = GetRuntimeLeaseValue("owner");
             if (owner == InstanceId)
             {
-                Settings.Set("runtime.owner", "", true);
-                Settings.Set("runtime.lockUntil", "", true);
+                SetRuntimeLeaseValue("owner", "");
+                SetRuntimeLeaseValue("lockUntil", "");
             }
+        }
+
+        private string GetRuntimeLeaseValue(string name)
+        {
+            try
+            {
+                return CPH.GetGlobalVar<string>("udb_runtime_" + name, false) ?? "";
+            }
+            catch
+            {
+                return "";
+            }
+        }
+
+        private void SetRuntimeLeaseValue(string name, string value)
+        {
+            CPH.SetGlobalVar("udb_runtime_" + name, value ?? "", false);
         }
 
         public void RegisterCustomTriggers()
@@ -1678,8 +1801,8 @@ public class CPHInline
 
         private bool IsRuntimeLeaseActive()
         {
-            string owner = Settings.Get("runtime.owner", "");
-            string rawUntil = Settings.Get("runtime.lockUntil", "");
+            string owner = GetRuntimeLeaseValue("owner");
+            string rawUntil = GetRuntimeLeaseValue("lockUntil");
             DateTime lockUntil;
             return owner == InstanceId
                 && DateTime.TryParse(rawUntil, null, DateTimeStyles.RoundtripKind, out lockUntil)
@@ -1689,6 +1812,12 @@ public class CPHInline
         public bool AuthorizeDonationAlerts()
         {
             var provider = CreateDonationAlertsProvider();
+            return provider.RunOAuthFlow();
+        }
+
+        public bool AuthorizeStreamlabs()
+        {
+            var provider = new StreamlabsProvider(Settings, Logger);
             return provider.RunOAuthFlow();
         }
 
@@ -1715,6 +1844,127 @@ public class CPHInline
             {
                 Logger.Warn("Popup error: " + ex.Message);
             }
+        }
+
+        private bool ShowUpdatePopup(string version, string releaseName, string releaseType, string notes, string language)
+        {
+            bool downloadRequested = false;
+            Exception popupError = null;
+            var popupThread = new Thread(new ThreadStart(delegate
+            {
+                try
+                {
+                    bool russian = language == "ru";
+                    bool ukrainian = language == "uk";
+                    string normalizedType = (releaseType ?? "").Trim().ToLowerInvariant();
+                    string typeText;
+                    if (russian)
+                    {
+                        typeText = normalizedType == "hotfix" ? "Hotfix"
+                            : normalizedType == "beta" ? "Новая бета"
+                            : normalizedType == "release" ? "Релиз"
+                            : releaseType;
+                    }
+                    else if (ukrainian)
+                    {
+                        typeText = normalizedType == "hotfix" ? "Hotfix"
+                            : normalizedType == "beta" ? "Нова бета"
+                            : normalizedType == "release" ? "Реліз"
+                            : releaseType;
+                    }
+                    else
+                    {
+                        typeText = normalizedType == "hotfix" ? "Hotfix"
+                            : normalizedType == "beta" ? "New beta"
+                            : normalizedType == "release" ? "Release"
+                            : releaseType;
+                    }
+
+                    using (var form = new System.Windows.Forms.Form())
+                    using (var title = new System.Windows.Forms.Label())
+                    using (var versionLabel = new System.Windows.Forms.Label())
+                    using (var details = new System.Windows.Forms.TextBox())
+                    using (var downloadButton = new System.Windows.Forms.Button())
+                    using (var cancelButton = new System.Windows.Forms.Button())
+                    {
+                        form.Text = "DonConnect";
+                        form.Width = 620;
+                        form.Height = 360;
+                        form.StartPosition = System.Windows.Forms.FormStartPosition.CenterScreen;
+                        form.FormBorderStyle = System.Windows.Forms.FormBorderStyle.FixedDialog;
+                        form.MaximizeBox = false;
+                        form.MinimizeBox = false;
+                        form.ShowInTaskbar = true;
+                        form.TopMost = true;
+
+                        title.Left = 24;
+                        title.Top = 20;
+                        title.Width = 555;
+                        title.Height = 28;
+                        title.Text = russian ? "Доступна новая версия DonConnect"
+                            : ukrainian ? "Доступна нова версія DonConnect"
+                            : "A new DonConnect version is available";
+
+                        versionLabel.Left = 24;
+                        versionLabel.Top = 55;
+                        versionLabel.Width = 555;
+                        versionLabel.Height = 34;
+                        versionLabel.Text = (string.IsNullOrWhiteSpace(releaseName) ? "DonConnect" : releaseName)
+                            + "  |  " + (russian ? "Версия " : ukrainian ? "Версія " : "Version ") + version
+                            + (string.IsNullOrWhiteSpace(typeText) ? "" : "  |  " + typeText);
+
+                        details.Left = 24;
+                        details.Top = 96;
+                        details.Width = 555;
+                        details.Height = 160;
+                        details.Multiline = true;
+                        details.ReadOnly = true;
+                        details.TabStop = false;
+                        details.ScrollBars = System.Windows.Forms.ScrollBars.Vertical;
+                        details.Text = string.IsNullOrWhiteSpace(notes)
+                            ? (russian ? "Откройте страницу релиза, чтобы посмотреть изменения."
+                                : ukrainian ? "Відкрийте сторінку релізу, щоб переглянути зміни."
+                                : "Open the release page to review the changes.")
+                            : notes;
+
+                        downloadButton.Left = 268;
+                        downloadButton.Top = 275;
+                        downloadButton.Width = 150;
+                        downloadButton.Height = 34;
+                        downloadButton.Text = russian ? "Скачать сейчас" : ukrainian ? "Завантажити" : "Download now";
+                        downloadButton.DialogResult = System.Windows.Forms.DialogResult.OK;
+
+                        cancelButton.Left = 429;
+                        cancelButton.Top = 275;
+                        cancelButton.Width = 150;
+                        cancelButton.Height = 34;
+                        cancelButton.Text = russian ? "Отмена" : ukrainian ? "Скасувати" : "Cancel";
+                        cancelButton.DialogResult = System.Windows.Forms.DialogResult.Cancel;
+
+                        form.AcceptButton = downloadButton;
+                        form.CancelButton = cancelButton;
+                        form.Controls.Add(title);
+                        form.Controls.Add(versionLabel);
+                        form.Controls.Add(details);
+                        form.Controls.Add(downloadButton);
+                        form.Controls.Add(cancelButton);
+                        downloadRequested = form.ShowDialog() == System.Windows.Forms.DialogResult.OK;
+                    }
+                }
+                catch (Exception ex)
+                {
+                    popupError = ex;
+                }
+            }));
+
+            popupThread.IsBackground = true;
+            popupThread.SetApartmentState(ApartmentState.STA);
+            popupThread.Start();
+            popupThread.Join();
+
+            if (popupError != null)
+                Logger.Warn("Update popup error: " + popupError.Message);
+            return downloadRequested;
         }
 
         public DonationAlertsProvider CreateDonationAlertsProvider()
@@ -3172,7 +3422,7 @@ public static class DonConnectNetwork
         Configure();
         int safeTimeout = Math.Max(1000, timeoutMs);
         request.Accept = "application/json";
-        request.UserAgent = "DonConnect/0.13.0-beta.3.16";
+        request.UserAgent = "DonConnect/0.13.0-beta.3.19";
         request.Timeout = safeTimeout;
         request.ReadWriteTimeout = safeTimeout;
         request.KeepAlive = false;
@@ -3499,6 +3749,7 @@ public class DonationAlertsProvider : IDonationProvider
         {
             try
             {
+                accessToken = Settings.Get(ProviderKey + ".accessToken", accessToken);
                 await ConnectSocketOnce(accessToken, token);
                 retryDelayMs = 3000;
             }
@@ -3531,6 +3782,8 @@ public class DonationAlertsProvider : IDonationProvider
     {
         var profile = GetProfile(accessToken);
         Socket = new ClientWebSocket();
+        try { Socket.Options.KeepAliveInterval = TimeSpan.FromSeconds(20); } catch { }
+        try { Socket.Options.Proxy = WebRequest.DefaultWebProxy; } catch { }
         await Socket.ConnectAsync(new Uri(SocketUrl), token);
 
         string clientId = await AuthorizeSocket(profile.SocketConnectionToken, token);
@@ -3821,7 +4074,11 @@ public class DonationAlertsProvider : IDonationProvider
 
     private static Dictionary<string, string> Bearer(string token)
     {
-        return new Dictionary<string, string> { { "Authorization", "Bearer " + token } };
+        return new Dictionary<string, string>
+        {
+            { "Authorization", "Bearer " + token },
+            { "X-Requested-With", "XMLHttpRequest" }
+        };
     }
 
     private static string HttpJson(string method, string url, string payload, Dictionary<string, string> headers)
@@ -4270,6 +4527,9 @@ public class StreamElementsProvider : IDonationProvider
 public class StreamlabsProvider : IDonationProvider
 {
     private const string ProviderKey = "streamlabs";
+    private const string ApiHost = "https://streamlabs.com/api/v2.0";
+    private const string RedirectUri = "http://127.0.0.1:8598/donconnect/streamlabs/callback/";
+    private const string Scope = "donations.read";
     private readonly BridgeSettings Settings;
     private readonly BridgeLogger Logger;
     private CancellationTokenSource Cancellation;
@@ -4288,12 +4548,17 @@ public class StreamlabsProvider : IDonationProvider
         if (!Settings.GetBool("streamlabs.enabled", false))
             return Task.FromResult(0);
 
-        string token = Settings.Get("streamlabs.token", "");
+        string token = AccessToken();
         if (string.IsNullOrWhiteSpace(token))
         {
-            Logger.Warn("Streamlabs включен, но token не задан.");
-            ProviderDiagnostics.Missing(Settings, ProviderKey, "missing token");
-            return Task.FromResult(0);
+            if (TryRefreshToken())
+                token = AccessToken();
+            if (string.IsNullOrWhiteSpace(token))
+            {
+                Logger.Warn("Streamlabs включен, но OAuth access token отсутствует. Подключите Streamlabs на странице площадок.");
+                ProviderDiagnostics.Missing(Settings, ProviderKey, "missing OAuth access token");
+                return Task.FromResult(0);
+            }
         }
 
         Cancellation = new CancellationTokenSource();
@@ -4313,7 +4578,28 @@ public class StreamlabsProvider : IDonationProvider
 
     public Task<bool> ValidateCredentialsAsync()
     {
-        return Task.FromResult(!string.IsNullOrWhiteSpace(Settings.Get("streamlabs.token", "")));
+        string token = AccessToken();
+        if (string.IsNullOrWhiteSpace(token) && TryRefreshToken())
+            token = AccessToken();
+        if (string.IsNullOrWhiteSpace(token))
+            return Task.FromResult(false);
+
+        try
+        {
+            HttpGet(ApiHost + "/donations?limit=1", Bearer(token));
+            Logger.Info("Streamlabs: OAuth token успешно проверен через API v2.");
+            return Task.FromResult(true);
+        }
+        catch (WebException ex)
+        {
+            if (IsAuthorizationError(ex) && TryRefreshToken())
+            {
+                Logger.Info("Streamlabs: access token обновлен.");
+                return Task.FromResult(true);
+            }
+            Logger.Warn("Streamlabs: токен не прошел проверку. " + WebError(ex));
+            return Task.FromResult(false);
+        }
     }
 
     private async Task PollLoop(string token, CancellationToken cancel)
@@ -4354,15 +4640,194 @@ public class StreamlabsProvider : IDonationProvider
             {
                 ProviderDiagnostics.Disconnected(Settings, ProviderKey, ex.Message);
                 Logger.Warn("Streamlabs: ошибка polling. " + ex.Message);
+                var web = ex as WebException;
+                if (web != null && IsAuthorizationError(web) && TryRefreshToken())
+                    token = AccessToken();
             }
 
             await Task.Delay(TimeSpan.FromSeconds(15), cancel);
         }
     }
 
+    public bool RunOAuthFlow()
+    {
+        string clientId = Settings.Get(ProviderKey + ".clientId", "").Trim();
+        string clientSecret = Settings.Get(ProviderKey + ".clientSecret", "").Trim();
+        if (string.IsNullOrWhiteSpace(clientId) || string.IsNullOrWhiteSpace(clientSecret))
+        {
+            Logger.Warn("Streamlabs: сначала создайте OAuth-приложение и сохраните Client ID + Client Secret.");
+            return false;
+        }
+
+        string state = Guid.NewGuid().ToString("N");
+        string url = ApiHost + "/authorize?response_type=code"
+            + "&client_id=" + Uri.EscapeDataString(clientId)
+            + "&redirect_uri=" + Uri.EscapeDataString(RedirectUri)
+            + "&scope=" + Uri.EscapeDataString(Scope)
+            + "&state=" + Uri.EscapeDataString(state);
+
+        Logger.Info("Streamlabs: открываю OAuth-авторизацию в браузере.");
+        DonConnectShell.OpenUrl(url);
+        string code = WaitForOAuthCode(state);
+        if (string.IsNullOrWhiteSpace(code))
+        {
+            Logger.Warn("Streamlabs: код авторизации не получен.");
+            return false;
+        }
+
+        return ExchangeCodeForToken(code, clientId, clientSecret);
+    }
+
+    private string AccessToken()
+    {
+        string token = Settings.Get(ProviderKey + ".accessToken", "").Trim();
+        if (!string.IsNullOrWhiteSpace(token))
+            return token;
+
+        string legacy = Settings.Get(ProviderKey + ".token", "").Trim();
+        if (!string.IsNullOrWhiteSpace(legacy))
+            Settings.Set(ProviderKey + ".accessToken", legacy, true);
+        return legacy;
+    }
+
+    private bool ExchangeCodeForToken(string code, string clientId, string clientSecret)
+    {
+        var values = new Dictionary<string, string>
+        {
+            { "grant_type", "authorization_code" },
+            { "client_id", clientId },
+            { "client_secret", clientSecret },
+            { "redirect_uri", RedirectUri },
+            { "code", code }
+        };
+
+        try
+        {
+            SaveTokens(JObject.Parse(HttpForm(ApiHost + "/token", values)));
+            Settings.Set(ProviderKey + ".enabled", "true", true);
+            Logger.Info("Streamlabs: OAuth-токены получены и сохранены.");
+            return true;
+        }
+        catch (Exception ex)
+        {
+            Logger.Warn("Streamlabs: не удалось получить OAuth-токены. " + ex.Message);
+            return false;
+        }
+    }
+
+    private bool TryRefreshToken()
+    {
+        string refreshToken = Settings.Get(ProviderKey + ".refreshToken", "").Trim();
+        string clientId = Settings.Get(ProviderKey + ".clientId", "").Trim();
+        string clientSecret = Settings.Get(ProviderKey + ".clientSecret", "").Trim();
+        if (string.IsNullOrWhiteSpace(refreshToken) || string.IsNullOrWhiteSpace(clientId) || string.IsNullOrWhiteSpace(clientSecret))
+            return false;
+
+        var values = new Dictionary<string, string>
+        {
+            { "grant_type", "refresh_token" },
+            { "client_id", clientId },
+            { "client_secret", clientSecret },
+            { "redirect_uri", RedirectUri },
+            { "refresh_token", refreshToken }
+        };
+
+        try
+        {
+            SaveTokens(JObject.Parse(HttpForm(ApiHost + "/token", values)));
+            return true;
+        }
+        catch (Exception ex)
+        {
+            Logger.Warn("Streamlabs: refresh token не сработал. " + ex.Message);
+            return false;
+        }
+    }
+
+    private void SaveTokens(JObject json)
+    {
+        string accessToken = S(json["access_token"]).Trim();
+        string refreshToken = S(json["refresh_token"]).Trim();
+        if (string.IsNullOrWhiteSpace(accessToken))
+            throw new Exception("Streamlabs не вернул access_token.");
+
+        Settings.Set(ProviderKey + ".accessToken", accessToken, true);
+        Settings.Set(ProviderKey + ".token", accessToken, true);
+        if (!string.IsNullOrWhiteSpace(refreshToken))
+            Settings.Set(ProviderKey + ".refreshToken", refreshToken, true);
+    }
+
+    private string WaitForOAuthCode(string expectedState)
+    {
+        var listener = new HttpListener();
+        listener.Prefixes.Add(RedirectUri);
+        try
+        {
+            listener.Start();
+            Task<HttpListenerContext> task = listener.GetContextAsync();
+            if (!task.Wait(TimeSpan.FromMinutes(3)))
+                return "";
+
+            HttpListenerContext context = task.Result;
+            string code = context.Request.QueryString["code"] ?? "";
+            string state = context.Request.QueryString["state"] ?? "";
+            string error = context.Request.QueryString["error"] ?? "";
+            bool valid = string.IsNullOrWhiteSpace(error) && !string.IsNullOrWhiteSpace(code) && state == expectedState;
+            string title = valid ? "Streamlabs подключен" : "Streamlabs не подключен";
+            string detail = valid ? "Можно закрыть эту вкладку и вернуться в DonConnect." : "Авторизация отменена или ответ не прошел проверку безопасности.";
+            byte[] bytes = Encoding.UTF8.GetBytes("<!doctype html><html><head><meta charset=\"utf-8\"><title>DonConnect</title></head><body style=\"font-family:Segoe UI,Arial;margin:40px\"><h2>" + title + "</h2><p>" + detail + "</p></body></html>");
+            context.Response.ContentType = "text/html; charset=utf-8";
+            context.Response.ContentLength64 = bytes.Length;
+            context.Response.OutputStream.Write(bytes, 0, bytes.Length);
+            context.Response.OutputStream.Close();
+            return valid ? code : "";
+        }
+        catch (Exception ex)
+        {
+            Logger.Warn("Streamlabs: локальный OAuth callback не запустился. " + ex.Message);
+            return "";
+        }
+        finally
+        {
+            try { listener.Stop(); } catch { }
+            try { listener.Close(); } catch { }
+        }
+    }
+
+    private static string HttpForm(string url, Dictionary<string, string> values)
+    {
+        string body = string.Join("&", values.Select(pair => Uri.EscapeDataString(pair.Key) + "=" + Uri.EscapeDataString(pair.Value ?? "")).ToArray());
+        byte[] bytes = Encoding.UTF8.GetBytes(body);
+        DonConnectNetwork.Configure();
+        var request = (HttpWebRequest)WebRequest.Create(url);
+        request.Method = "POST";
+        DonConnectNetwork.ApplyJsonDefaults(request, 20000);
+        request.ContentType = "application/x-www-form-urlencoded";
+        request.Headers["X-Requested-With"] = "XMLHttpRequest";
+        request.ContentLength = bytes.Length;
+        using (Stream stream = request.GetRequestStream())
+            stream.Write(bytes, 0, bytes.Length);
+        using (var response = (HttpWebResponse)request.GetResponse())
+        using (var stream = response.GetResponseStream())
+        using (var reader = new StreamReader(stream, Encoding.UTF8))
+            return reader.ReadToEnd();
+    }
+
+    private static bool IsAuthorizationError(WebException ex)
+    {
+        var response = ex == null ? null : ex.Response as HttpWebResponse;
+        return response != null && (response.StatusCode == HttpStatusCode.Unauthorized || response.StatusCode == HttpStatusCode.Forbidden);
+    }
+
+    private static string WebError(WebException ex)
+    {
+        var response = ex == null ? null : ex.Response as HttpWebResponse;
+        return response == null ? (ex == null ? "network error" : ex.Message) : ((int)response.StatusCode).ToString(CultureInfo.InvariantCulture) + " " + response.StatusDescription;
+    }
+
     private List<UnifiedDonationEvent> Fetch(string token, string afterId)
     {
-        string url = "https://streamlabs.com/api/v2.0/donations?limit=100";
+        string url = ApiHost + "/donations?limit=100";
         if (!string.IsNullOrWhiteSpace(afterId))
             url += "&after=" + Uri.EscapeDataString(afterId);
 
@@ -4402,7 +4867,11 @@ public class StreamlabsProvider : IDonationProvider
 
     private static Dictionary<string, string> Bearer(string token)
     {
-        return new Dictionary<string, string> { { "Authorization", "Bearer " + token } };
+        return new Dictionary<string, string>
+        {
+            { "Authorization", "Bearer " + token },
+            { "X-Requested-With", "XMLHttpRequest" }
+        };
     }
 
     internal static string HttpGet(string url, Dictionary<string, string> headers)
@@ -6144,7 +6613,7 @@ public class DonConnectWidgetServer
 {
     private const string Host = "127.0.0.1";
     private const int DefaultPort = 3987;
-    private const string EditorVersion = "0.13.0-beta.3.16";
+    private const string EditorVersion = "0.13.0-beta.3.19";
     private const int MaxHttpBodyBytes = 48 * 1024 * 1024;
     private const int MaxAlertMediaBytes = 32 * 1024 * 1024;
     private readonly BridgeSettings BridgeSettings;
@@ -6152,6 +6621,7 @@ public class DonConnectWidgetServer
     private readonly Action<UnifiedDonationEvent> DonationHandler;
     private readonly Func<UnifiedDonationEvent, string, decimal> CurrencyConverter;
     private readonly Func<bool> DonationAlertsAuthorizer;
+    private readonly Func<bool> StreamlabsAuthorizer;
     private readonly Action ProvidersRestart;
     private readonly object StateLock = new object();
     private readonly object SpeechLock = new object();
@@ -6180,13 +6650,14 @@ public class DonConnectWidgetServer
     private bool CreditsTestMode;
     private readonly DateTime SessionStartedUtc = DateTime.UtcNow;
 
-    public DonConnectWidgetServer(BridgeSettings settings, BridgeLogger logger, Action<UnifiedDonationEvent> donationHandler, Func<UnifiedDonationEvent, string, decimal> currencyConverter, Func<bool> donationAlertsAuthorizer, Action providersRestart)
+    public DonConnectWidgetServer(BridgeSettings settings, BridgeLogger logger, Action<UnifiedDonationEvent> donationHandler, Func<UnifiedDonationEvent, string, decimal> currencyConverter, Func<bool> donationAlertsAuthorizer, Func<bool> streamlabsAuthorizer, Action providersRestart)
     {
         BridgeSettings = settings;
         Logger = logger;
         DonationHandler = donationHandler;
         CurrencyConverter = currencyConverter;
         DonationAlertsAuthorizer = donationAlertsAuthorizer;
+        StreamlabsAuthorizer = streamlabsAuthorizer;
         ProvidersRestart = providersRestart;
         Port = ReadPort();
         CurrentSettings = LoadSettings();
@@ -6205,6 +6676,7 @@ public class DonConnectWidgetServer
     public string ProvidersUrl { get { return BaseUrl + "/providers?v=" + EditorVersion; } }
     public string WidgetUrl { get { return BaseUrl + "/widget"; } }
     public string GoalUrl { get { return BaseUrl + "/goal"; } }
+    public string MilestonesUrl { get { return BaseUrl + "/milestones"; } }
     public string TimerUrl { get { return BaseUrl + "/timer"; } }
     public string CreditsUrl { get { return BaseUrl + "/credits"; } }
     public string LeaderboardUrl { get { return BaseUrl + "/leaderboard"; } }
@@ -6883,6 +7355,9 @@ public class DonConnectWidgetServer
             case "/donconnect/goal":
                 WriteResponse(stream, 200, "text/html; charset=utf-8", GoalTimerHtml("goal"));
                 return true;
+            case "/donconnect/milestones":
+                WriteResponse(stream, 200, "text/html; charset=utf-8", GoalMilestonesHtml());
+                return true;
             case "/donconnect/timer":
                 WriteResponse(stream, 200, "text/html; charset=utf-8", GoalTimerHtml("timer"));
                 return true;
@@ -6982,8 +7457,14 @@ public class DonConnectWidgetServer
             case "/donconnect/api/provider-settings":
                 SaveProviderSettingsEndpoint(stream, body);
                 return true;
+            case "/donconnect/api/provider-reset":
+                ResetProviderEndpoint(stream, body);
+                return true;
             case "/donconnect/api/provider-authorize-donationalerts":
                 AuthorizeDonationAlertsEndpoint(stream);
+                return true;
+            case "/donconnect/api/provider-authorize-streamlabs":
+                AuthorizeStreamlabsEndpoint(stream);
                 return true;
             case "/donconnect/api/overlay-settings":
                 SaveOverlaySettingsEndpoint(stream, body);
@@ -7085,7 +7566,8 @@ public class DonConnectWidgetServer
         {
             OverlaySettings = NormalizeOverlaySettings(body);
             SaveOverlaySettings(OverlaySettings);
-            ApplyOverlaySettings(OverlaySettings);
+            ApplyGoalSettings(OverlaySettings);
+            ApplyTimerSettingsWithoutReset(OverlaySettings);
             WriteJson(stream, OverlaySettingsForClient());
         }
         catch (Exception ex)
@@ -7721,7 +8203,10 @@ public class DonConnectWidgetServer
         donationAlerts["authMode"] = "own";
         result["donationalerts"] = donationAlerts;
         result["streamelements"] = ProviderClientState("streamelements", "accountId", "jwtToken");
-        result["streamlabs"] = ProviderClientState("streamlabs", "token");
+        JObject streamlabs = ProviderClientState("streamlabs", "accessToken", "clientId", "clientSecret");
+        if (!JsonBool(streamlabs, "accessTokenSaved", false) && !string.IsNullOrWhiteSpace(BridgeSettings.Get("streamlabs.token", "")))
+            streamlabs["accessTokenSaved"] = true;
+        result["streamlabs"] = streamlabs;
         result["donatepayru"] = ProviderClientState("donatepayru", "apiKey");
         result["donatepayeu"] = ProviderClientState("donatepayeu", "apiKey");
         result["donatestream"] = ProviderClientState("donatestream", "token", "endpoint");
@@ -7752,7 +8237,7 @@ public class DonConnectWidgetServer
             JObject providers = root["providers"] as JObject ?? root;
             SaveProviderInput(providers, "donationalerts", "accessToken", "clientId", "clientSecret");
             SaveProviderInput(providers, "streamelements", "accountId", "jwtToken");
-            SaveProviderInput(providers, "streamlabs", "token");
+            SaveProviderInput(providers, "streamlabs", "accessToken", "clientId", "clientSecret");
             SaveProviderInput(providers, "donatepayru", "apiKey");
             SaveProviderInput(providers, "donatepayeu", "apiKey");
             SaveProviderInput(providers, "donatestream", "token", "endpoint");
@@ -7770,6 +8255,12 @@ public class DonConnectWidgetServer
                 && (string.IsNullOrWhiteSpace(BridgeSettings.Get("donationalerts.clientId", ""))
                     || string.IsNullOrWhiteSpace(BridgeSettings.Get("donationalerts.clientSecret", ""))))
                 throw new InvalidOperationException("DonationAlerts: сначала создайте приложение и вставьте Client ID + Client Secret.");
+            if (BridgeSettings.GetBool("streamlabs.enabled", false)
+                && string.IsNullOrWhiteSpace(BridgeSettings.Get("streamlabs.accessToken", ""))
+                && string.IsNullOrWhiteSpace(BridgeSettings.Get("streamlabs.token", ""))
+                && (string.IsNullOrWhiteSpace(BridgeSettings.Get("streamlabs.clientId", ""))
+                    || string.IsNullOrWhiteSpace(BridgeSettings.Get("streamlabs.clientSecret", ""))))
+                throw new InvalidOperationException("Streamlabs: вставьте готовый access token или создайте приложение и укажите Client ID + Client Secret.");
 
             WriteJson(stream, ProviderSettingsForClient());
             RestartProvidersInBackground();
@@ -7800,6 +8291,42 @@ public class DonConnectWidgetServer
         }
     }
 
+    private void ResetProviderEndpoint(NetworkStream stream, string body)
+    {
+        try
+        {
+            JObject request = string.IsNullOrWhiteSpace(body) ? new JObject() : JObject.Parse(body);
+            string provider = JsonText(request, "provider").Trim().ToLowerInvariant();
+            string[] fields;
+            switch (provider)
+            {
+                case "donationalerts": fields = new[] { "enabled", "accessToken", "refreshToken", "clientId", "clientSecret", "authMode" }; break;
+                case "streamlabs": fields = new[] { "enabled", "token", "accessToken", "refreshToken", "clientId", "clientSecret", "lastDonationId" }; break;
+                case "streamelements": fields = new[] { "enabled", "accountId", "jwtToken" }; break;
+                case "donatepayru":
+                case "donatepayeu": fields = new[] { "enabled", "apiKey", "lastTransactionId", "seenDonationIds", "enabledAt" }; break;
+                case "donatex": fields = new[] { "enabled", "accessToken" }; break;
+                case "oda": fields = new[] { "enabled", "accessToken" }; break;
+                case "donatestream": fields = new[] { "enabled", "token", "endpoint" }; break;
+                case "destream": fields = new[] { "enabled", "clientId", "accessToken" }; break;
+                case "generic": fields = new[] { "enabled", "endpoint", "token" }; break;
+                default: throw new InvalidOperationException("Неизвестная площадка.");
+            }
+
+            foreach (string field in fields)
+                BridgeSettings.Set(provider + "." + field, "", true);
+            foreach (string field in new[] { "connection", "lastError", "lastSuccessAt", "lastAttemptAt", "nextRetryAt", "polling" })
+                BridgeSettings.Set(provider + ".diagnostics." + field, "", true);
+
+            WriteJson(stream, ProviderSettingsForClient());
+            RestartProvidersInBackground();
+        }
+        catch (Exception ex)
+        {
+            WriteError(stream, 400, "Provider was not reset: " + ex.Message);
+        }
+    }
+
     private void AuthorizeDonationAlertsEndpoint(NetworkStream stream)
     {
         try
@@ -7822,6 +8349,28 @@ public class DonConnectWidgetServer
         catch (Exception ex)
         {
             WriteError(stream, 400, "DonationAlerts authorization failed: " + ex.Message);
+        }
+    }
+
+    private void AuthorizeStreamlabsEndpoint(NetworkStream stream)
+    {
+        try
+        {
+            if (string.IsNullOrWhiteSpace(BridgeSettings.Get("streamlabs.clientId", ""))
+                || string.IsNullOrWhiteSpace(BridgeSettings.Get("streamlabs.clientSecret", "")))
+                throw new InvalidOperationException("Сначала создайте приложение Streamlabs и вставьте Client ID + Client Secret в DonConnect.");
+
+            BridgeSettings.Set("streamlabs.enabled", "true", true);
+            bool ok = StreamlabsAuthorizer != null && StreamlabsAuthorizer();
+            if (ok)
+                RestartProvidersInBackground();
+            JObject result = ProviderSettingsForClient();
+            result["authorized"] = ok;
+            WriteJson(stream, result);
+        }
+        catch (Exception ex)
+        {
+            WriteError(stream, 400, "Streamlabs authorization failed: " + ex.Message);
         }
     }
 
@@ -8273,6 +8822,7 @@ public class DonConnectWidgetServer
         result["editorUrl"] = EditorUrl;
         result["widgetUrl"] = WidgetUrl;
         result["goalUrl"] = GoalUrl;
+        result["milestonesUrl"] = MilestonesUrl;
         result["timerUrl"] = TimerUrl;
         result["creditsUrl"] = CreditsUrl;
         result["leaderboardUrl"] = LeaderboardUrl;
@@ -8290,6 +8840,7 @@ public class DonConnectWidgetServer
         result["url"] = WidgetUrl;
         result["widgetUrl"] = WidgetUrl;
         result["goalUrl"] = GoalUrl;
+        result["milestonesUrl"] = MilestonesUrl;
         result["timerUrl"] = TimerUrl;
         result["goalTimerUrl"] = BaseUrl + "/goal-timer";
         result["creditsUrl"] = CreditsUrl;
@@ -9363,6 +9914,30 @@ public class DonConnectWidgetServer
         json["GoalCurrent"] = "0";
         json["GoalTarget"] = "10000";
         json["GoalCurrency"] = "RUB";
+        json["MilestonesEnabled"] = false;
+        json["MilestonesTitle"] = "Этапы сбора";
+        json["MilestonesLayout"] = "both";
+        json["MilestonesShowAmounts"] = true;
+        json["MilestonesOnlyCompleted"] = false;
+        json["MilestonesWidth"] = 1000;
+        json["MilestonesHeight"] = 420;
+        json["MilestonesPadding"] = 28;
+        json["MilestonesBorderRadius"] = 18;
+        json["MilestonesTitleSize"] = 32;
+        json["MilestonesFontSize"] = 18;
+        json["MilestonesOpacity"] = 0.94;
+        json["MilestonesFontFamily"] = "";
+        json["MilestonesBackgroundColor"] = "#10131a";
+        json["MilestonesTrackColor"] = "#262b35";
+        json["MilestonesCompletedColor"] = "#35d07f";
+        json["MilestonesPendingColor"] = "#77808f";
+        json["MilestonesTextColor"] = "#f8fbff";
+        var milestones = new JArray();
+        milestones.Add(DefaultMilestone("1000", "Караоке"));
+        milestones.Add(DefaultMilestone("2500", "Просмотр фильма"));
+        milestones.Add(DefaultMilestone("5000", "Кулинарный стрим"));
+        milestones.Add(DefaultMilestone("10000", "Большой финал"));
+        json["Milestones"] = milestones;
         json["GoalDeadlineEnabled"] = false;
         json["GoalDeadlineTitle"] = "Сбор закончится через";
         json["GoalDeadlineEndsAt"] = "";
@@ -9541,6 +10116,14 @@ public class DonConnectWidgetServer
         return json;
     }
 
+    private JObject DefaultMilestone(string amount, string title)
+    {
+        var item = new JObject();
+        item["Amount"] = amount;
+        item["Title"] = title;
+        return item;
+    }
+
     private JObject DefaultCreditsSettings()
     {
         var json = new JObject();
@@ -9639,6 +10222,15 @@ public class DonConnectWidgetServer
         CopyJsonValues(result, incoming);
         result["Mode"] = NormalizeChoice(JsonText(result, "Mode"), "both", "goal", "timer", "both");
         result["GoalFormat"] = NormalizeChoice(JsonText(result, "GoalFormat"), "amount", "amount", "percent", "summary");
+        result["MilestonesLayout"] = NormalizeChoice(JsonText(result, "MilestonesLayout"), "both", "bar", "list", "both");
+        result["MilestonesWidth"] = ClampInt(JsonInt(result, "MilestonesWidth", 1000), 320, 1920);
+        result["MilestonesHeight"] = ClampInt(JsonInt(result, "MilestonesHeight", 420), 160, 1080);
+        result["MilestonesPadding"] = ClampInt(JsonInt(result, "MilestonesPadding", 28), 0, 120);
+        result["MilestonesBorderRadius"] = ClampInt(JsonInt(result, "MilestonesBorderRadius", 18), 0, 120);
+        result["MilestonesTitleSize"] = ClampInt(JsonInt(result, "MilestonesTitleSize", 32), 12, 120);
+        result["MilestonesFontSize"] = ClampInt(JsonInt(result, "MilestonesFontSize", 18), 10, 72);
+        result["MilestonesOpacity"] = ClampDouble(JsonDouble(result, "MilestonesOpacity", 0.94), 0, 1);
+        result["Milestones"] = NormalizeMilestones(result["Milestones"] as JArray);
         result["Width"] = ClampInt(JsonInt(result, "Width", 720), 240, 1920);
         result["PanelHeight"] = ClampInt(JsonInt(result, "PanelHeight", 0), 0, 1080);
         result["BorderRadius"] = ClampInt(JsonInt(result, "BorderRadius", 22), 0, 120);
@@ -9785,14 +10377,35 @@ public class DonConnectWidgetServer
         return result;
     }
 
+    private JArray NormalizeMilestones(JArray source)
+    {
+        var items = new List<JObject>();
+        if (source != null)
+        {
+            foreach (JObject item in source.OfType<JObject>())
+            {
+                decimal amount = JsonDecimal(item, "Amount", JsonDecimal(item, "amount", 0));
+                string title = LimitText(JsonText(item, "Title", JsonText(item, "title")), 120);
+                if (amount <= 0 || string.IsNullOrWhiteSpace(title))
+                    continue;
+                var normalized = new JObject();
+                normalized["Amount"] = amount.ToString(CultureInfo.InvariantCulture);
+                normalized["Title"] = title;
+                items.Add(normalized);
+                if (items.Count >= 10)
+                    break;
+            }
+        }
+        items.Sort((left, right) => JsonDecimal(left, "Amount", 0).CompareTo(JsonDecimal(right, "Amount", 0)));
+        var result = new JArray();
+        foreach (JObject item in items)
+            result.Add(item);
+        return result;
+    }
+
     private void ApplyOverlaySettings(JObject settings)
     {
-        BridgeSettings.Set("goal.enabled", JsonBool(settings, "GoalEnabled", true) ? "true" : "false", true);
-        BridgeSettings.Set("goal.headerTitle", JsonText(settings, "GoalHeaderTitle"), true);
-        BridgeSettings.Set("goal.title", JsonText(settings, "GoalTitle"), true);
-        BridgeSettings.Set("goal.current", JsonText(settings, "GoalCurrent"), true);
-        BridgeSettings.Set("goal.target", JsonText(settings, "GoalTarget"), true);
-        BridgeSettings.Set("goal.currency", JsonText(settings, "GoalCurrency"), true);
+        ApplyGoalSettings(settings);
 
         BridgeSettings.Set("timer.enabled", JsonBool(settings, "TimerEnabled", false) ? "true" : "false", true);
         BridgeSettings.Set("timer.headerTitle", JsonText(settings, "TimerHeaderTitle"), true);
@@ -9807,6 +10420,16 @@ public class DonConnectWidgetServer
         double seconds = JsonDouble(settings, "TimerStartSeconds", 0);
         BridgeSettings.Set("timer.endsAt", DateTime.UtcNow.AddSeconds(Math.Max(0, seconds)).ToString("o"), true);
         BridgeSettings.Set("timer.startedAt", DateTime.UtcNow.ToString("o"), true);
+    }
+
+    private void ApplyGoalSettings(JObject settings)
+    {
+        BridgeSettings.Set("goal.enabled", JsonBool(settings, "GoalEnabled", true) ? "true" : "false", true);
+        BridgeSettings.Set("goal.headerTitle", JsonText(settings, "GoalHeaderTitle"), true);
+        BridgeSettings.Set("goal.title", JsonText(settings, "GoalTitle"), true);
+        BridgeSettings.Set("goal.current", JsonText(settings, "GoalCurrent"), true);
+        BridgeSettings.Set("goal.target", JsonText(settings, "GoalTarget"), true);
+        BridgeSettings.Set("goal.currency", JsonText(settings, "GoalCurrency"), true);
     }
 
     private void ApplyTimerSettingsWithoutReset(JObject settings)
@@ -10622,6 +11245,18 @@ public class DonConnectWidgetServer
     input[type=""text""], input[type=""password""], select { width:100%; border:1px solid #cbd5df; border-radius:6px; padding:9px 10px; font:inherit; background:#fff; }
     .hint { padding:9px 10px; border:1px solid #d9e6f2; border-radius:7px; background:#f6faff; color:#3c5267; font-size:12px; font-weight:700; }
     .hint.warning { border-color:#f0c7bd; background:#fff7f5; color:#9f2d20; }
+    .setup-steps { display:grid; gap:12px; counter-reset:setup; }
+    .setup-step { position:relative; display:grid; gap:8px; padding:13px 13px 13px 48px; border:1px solid #d9e0e7; border-radius:8px; background:#fbfcfd; }
+    .setup-step::before { counter-increment:setup; content:counter(setup); position:absolute; left:13px; top:12px; width:25px; height:25px; display:grid; place-items:center; border-radius:50%; background:#1f7a4d; color:#fff; font-weight:900; }
+    .setup-step h3 { margin:0; font-size:15px; }
+    .setup-step p { margin:0; color:#536170; font-size:13px; }
+    .copy-value { display:grid; grid-template-columns:minmax(0,1fr) auto; gap:8px; align-items:center; }
+    .copy-value code { display:block; overflow:auto; padding:11px; border:2px solid #93b9a8; border-radius:7px; background:#fff; color:#10261c; font:700 14px/1.35 Consolas,monospace; user-select:all; white-space:nowrap; }
+    .connected-panel { padding:15px; border:1px solid #9fd4b8; border-radius:8px; background:#ecfdf3; color:#14532d; }
+    .connected-panel h3 { margin:0 0 5px; font-size:16px; }
+    .connected-panel p { margin:0; color:#276749; }
+    .provider-actions { display:flex; flex-wrap:wrap; gap:8px; margin-top:4px; padding-top:10px; border-top:1px solid #e3e9ef; }
+    button.small-danger { border-color:#efb4b4; color:#a61b1b; background:#fff7f7; }
     .row { display:flex; flex-wrap:wrap; gap:8px; align-items:center; }
     button, .link { display:inline-flex; align-items:center; justify-content:center; border:1px solid #b9c4cf; border-radius:7px; padding:8px 11px; background:#fff; color:#17202a; font:inherit; font-weight:800; text-decoration:none; cursor:pointer; }
     button:disabled { opacity:.55; cursor:not-allowed; }
@@ -10629,20 +11264,21 @@ public class DonConnectWidgetServer
     .saved { color:#1f7a4d; font-size:12px; font-weight:800; min-height:17px; }
     .footer { position:fixed; left:0; right:0; bottom:0; display:flex; align-items:center; justify-content:center; gap:12px; padding:12px; border-top:1px solid #d9e0e7; background:rgba(255,255,255,.96); }
     #status { color:#536170; font-weight:800; }
-    @media (max-width:700px) { .provider-body { grid-template-columns:1fr; padding-left:16px; } header { align-items:flex-start; } .health { white-space:normal; text-align:right; } }
+    .hidden { display:none !important; }
+    @media (max-width:700px) { .provider-body { grid-template-columns:1fr; padding-left:16px; } header { align-items:flex-start; } .health { white-space:normal; text-align:right; } .copy-value { grid-template-columns:1fr; } }
   </style>
 </head>
 <body>
   <header><h1>DonConnect: подключение площадок</h1><a href=""/donconnect/editor"">Редактор виджетов</a></header>
   <main>
     <p class=""intro"">Включите нужные площадки, вставьте токены и нажмите «Сохранить подключения». Сохранённые токены никогда не показываются обратно в браузере.</p>
-    <details class='provider' data-provider='donationalerts'><summary><span>DonationAlerts</span><strong class='health' data-health></strong></summary><div class='provider-body'><div><p>В Beta 3 DonConnect больше не использует общее приложение DonationAlerts. Создайте свое приложение, вставьте Client ID и Client Secret, сохраните подключения и нажмите авторизацию.</p><label class='enable'><input type='checkbox' data-enabled> Подключить</label></div><div class='fields'><div class='health-detail' data-health-detail></div><div class='hint' data-da-help>1. Нажмите «Создать приложение». 2. В DonationAlerts укажите Redirect URL: http://127.0.0.1:8597/donconnect/donationalerts/callback/ 3. Вставьте Client ID и Client Secret сюда.</div><label>Client ID приложения<input type='text' data-field='clientId' autocomplete='off'></label><label>Client Secret приложения<input type='password' data-field='clientSecret' autocomplete='off'></label><div class='row'><a class='link' href='https://www.donationalerts.com/application/clients' target='_blank' rel='noreferrer'>Создать приложение</a><a class='link' href='https://www.donationalerts.com/dashboard/general' target='_blank' rel='noreferrer'>Личный кабинет</a><button type='button' id='authorizeDa'>Авторизовать DonationAlerts</button></div><div class='saved' data-saved></div></div></div></details>
+    <details class='provider' data-provider='donationalerts'><summary><span>DonationAlerts</span><strong class='health' data-health></strong></summary><div class='provider-body'><div><p>Подключается через ваше личное приложение DonationAlerts. Данные приложения и токены хранятся только локально в DonConnect.</p><label class='enable'><input type='checkbox' data-enabled> Подключить</label></div><div class='fields'><div class='health-detail' data-health-detail></div><div class='connected-panel hidden' data-da-connected><h3>Приложение DonationAlerts подключено</h3><p>Повторно создавать приложение не нужно. Для другого аккаунта или нового приложения нажмите «Сбросить подключение» ниже.</p></div><div class='setup-steps' data-da-setup><section class='setup-step'><h3>Скопируйте Redirect URL</h3><p>Этот адрес нужно без изменений вставить в поле Redirect URL приложения DonationAlerts.</p><div class='copy-value'><code id='daRedirectUrl'>http://127.0.0.1:8597/donconnect/donationalerts/callback/</code><button type='button' data-copy-target='daRedirectUrl'>Копировать URL</button></div></section><section class='setup-step'><h3>Создайте приложение DonationAlerts</h3><p>Нажмите кнопку, создайте приложение DonConnect и вставьте скопированный Redirect URL.</p><a class='link' href='https://www.donationalerts.com/application/clients' target='_blank' rel='noreferrer'>Создать приложение</a></section><section class='setup-step'><h3>Вставьте данные приложения</h3><p>Client ID выглядит как число, например 12345. Client Secret — длинная секретная строка. Не показывайте её на стриме.</p><label>Client ID приложения<input type='text' data-field='clientId' autocomplete='off' placeholder='Например: 12345'></label><label>Client Secret приложения<input type='password' data-field='clientSecret' autocomplete='off' placeholder='Вставьте Client Secret'></label></section><section class='setup-step'><h3>Сохраните и авторизуйтесь</h3><p>После сохранения откроется DonationAlerts. Разрешите DonConnect получать уведомления о донатах.</p><button type='button' class='primary' id='authorizeDa'>Авторизовать DonationAlerts</button></section></div><div class='hint warning' data-da-help></div><div class='saved' data-saved></div></div></div></details>
     <details class=""provider"" data-provider=""donatex""><summary><span>DonateX.gg</span><strong class=""health"" data-health></strong></summary><div class=""provider-body""><div><label class=""enable""><input type=""checkbox"" data-enabled> Подключить</label></div><div class=""fields""><div class=""health-detail"" data-health-detail></div><label>Access token<input type=""password"" data-field=""accessToken"" autocomplete=""off""></label><a class=""link"" href=""https://donatex.gg/streamer/settings"" target=""_blank"" rel=""noreferrer"">Где взять токен</a><div class=""saved"" data-saved></div></div></div></details>
     <details class=""provider"" data-provider=""donatepayru""><summary><span>DonatePay RU</span><strong class=""health"" data-health></strong></summary><div class=""provider-body""><div><label class=""enable""><input type=""checkbox"" data-enabled> Подключить</label></div><div class=""fields""><div class=""health-detail"" data-health-detail></div><label>API key<input type=""password"" data-field=""apiKey"" autocomplete=""off""></label><a class=""link"" href=""https://donatepay.ru/page/api"" target=""_blank"" rel=""noreferrer"">Открыть страницу API</a><div class=""saved"" data-saved></div></div></div></details>
     <details class=""provider"" data-provider=""donatepayeu""><summary><span>DonatePay EU</span><strong class=""health"" data-health></strong></summary><div class=""provider-body""><div><label class=""enable""><input type=""checkbox"" data-enabled> Подключить</label></div><div class=""fields""><div class=""health-detail"" data-health-detail></div><label>API key<input type=""password"" data-field=""apiKey"" autocomplete=""off""></label><a class=""link"" href=""https://donatepay.ru/page/api"" target=""_blank"" rel=""noreferrer"">Открыть страницу API</a><div class=""saved"" data-saved></div></div></div></details>
     <details class=""provider"" data-provider=""oda""><summary><span>ODA</span><strong class=""health"" data-health></strong></summary><div class=""provider-body""><div><p>Не включайте отдельно те же площадки, которые уже агрегирует ODA, без проверки дублей.</p><label class=""enable""><input type=""checkbox"" data-enabled> Подключить</label></div><div class=""fields""><div class=""health-detail"" data-health-detail></div><label>Access token<input type=""password"" data-field=""accessToken"" autocomplete=""off""></label><a class=""link"" href=""https://opendonationassistant.mintlify.app/auth"" target=""_blank"" rel=""noreferrer"">Инструкция по токену</a><div class=""saved"" data-saved></div></div></div></details>
     <details class=""provider"" data-provider=""streamelements""><summary><span>StreamElements</span><strong class=""health"" data-health></strong></summary><div class=""provider-body""><div><label class=""enable""><input type=""checkbox"" data-enabled> Подключить</label></div><div class=""fields""><div class=""health-detail"" data-health-detail></div><label>Account ID<input type=""text"" data-field=""accountId"" autocomplete=""off""></label><label>JWT token<input type=""password"" data-field=""jwtToken"" autocomplete=""off""></label><a class=""link"" href=""https://streamelements.com/dashboard/account/channels"" target=""_blank"" rel=""noreferrer"">Аккаунт StreamElements</a><div class=""saved"" data-saved></div></div></div></details>
-    <details class=""provider"" data-provider=""streamlabs""><summary><span>Streamlabs</span><strong class=""health"" data-health></strong></summary><div class=""provider-body""><div><label class=""enable""><input type=""checkbox"" data-enabled> Подключить</label></div><div class=""fields""><div class=""health-detail"" data-health-detail></div><label>Token<input type=""password"" data-field=""token"" autocomplete=""off""></label><a class=""link"" href=""https://streamlabs.com/dashboard#/settings/api-settings"" target=""_blank"" rel=""noreferrer"">API settings</a><div class=""saved"" data-saved></div></div></div></details>
+    <details class=""provider"" data-provider=""streamlabs""><summary><span>Streamlabs</span><strong class=""health"" data-health></strong></summary><div class=""provider-body""><div><p>DonConnect использует официальный Streamlabs API v2 с правом чтения донатов.</p><label class=""enable""><input type=""checkbox"" data-enabled> Подключить</label></div><div class=""fields""><div class=""health-detail"" data-health-detail></div><div class=""setup-steps""><section class=""setup-step""><h3>Скопируйте Redirect URL</h3><div class=""copy-value""><code id=""streamlabsRedirectUrl"">http://127.0.0.1:8598/donconnect/streamlabs/callback/</code><button type=""button"" data-copy-target=""streamlabsRedirectUrl"">Копировать URL</button></div></section><section class=""setup-step""><h3>Создайте приложение Streamlabs</h3><p>Укажите Redirect URL выше. Пока приложение не одобрено Streamlabs, добавьте свой аккаунт в whitelist приложения.</p><div class=""row""><a class=""link"" href=""https://dev.streamlabs.com/docs/register-your-application"" target=""_blank"" rel=""noreferrer"">Инструкция Streamlabs</a><a class=""link"" href=""https://streamlabs.com/dashboard#/settings/api-settings"" target=""_blank"" rel=""noreferrer"">API settings</a></div></section><section class=""setup-step""><h3>Вставьте данные приложения</h3><label>Client ID<input type=""text"" data-field=""clientId"" autocomplete=""off"" placeholder=""Client ID""></label><label>Client Secret<input type=""password"" data-field=""clientSecret"" autocomplete=""off"" placeholder=""Client Secret""></label><label>Готовый access token, если он уже есть<input type=""password"" data-field=""accessToken"" autocomplete=""off"" placeholder=""Необязательно при OAuth""></label></section><section class=""setup-step""><h3>Сохраните и авторизуйтесь</h3><button type=""button"" class=""primary"" id=""authorizeStreamlabs"">Авторизовать Streamlabs</button></section></div><div class=""saved"" data-saved></div></div></div></details>
     <details class=""provider"" data-provider=""donatestream""><summary><span>Donate.Stream</span><strong class=""health"" data-health></strong></summary><div class=""provider-body""><div><label class=""enable""><input type=""checkbox"" data-enabled> Подключить</label></div><div class=""fields""><div class=""health-detail"" data-health-detail></div><label>Token<input type=""password"" data-field=""token"" autocomplete=""off""></label><label>Endpoint, если используется<input type=""text"" data-field=""endpoint"" autocomplete=""off""></label><div class=""saved"" data-saved></div></div></div></details>
     <details class=""provider"" data-provider=""destream""><summary><span>deStream</span><strong class=""health"" data-health></strong></summary><div class=""provider-body""><div><label class=""enable""><input type=""checkbox"" data-enabled> Подключить</label></div><div class=""fields""><div class=""health-detail"" data-health-detail></div><label>Client ID<input type=""text"" data-field=""clientId"" autocomplete=""off""></label><label>Access token<input type=""password"" data-field=""accessToken"" autocomplete=""off""></label><div class=""saved"" data-saved></div></div></div></details>
     <details class=""provider"" data-provider=""generic""><summary><span>Generic API</span><strong class=""health"" data-health></strong></summary><div class=""provider-body""><div><label class=""enable""><input type=""checkbox"" data-enabled> Подключить</label></div><div class=""fields""><div class=""health-detail"" data-health-detail></div><label>Endpoint<input type=""text"" data-field=""endpoint"" autocomplete=""off""></label><label>Token, если нужен<input type=""password"" data-field=""token"" autocomplete=""off""></label><div class=""saved"" data-saved></div></div></div></details>
@@ -10673,17 +11309,24 @@ public class DonConnectWidgetServer
     function escapeHtml(value) { return String(value || '').replace(/[&<>'\x22]/g, ch => { const c = ch.charCodeAt(0); if (c === 38) return '&amp;'; if (c === 60) return '&lt;'; if (c === 62) return '&gt;'; if (c === 39) return '&#39;'; return '&quot;'; }); }
     function escapeAttr(value) { return escapeHtml(value); }
     function cleanDiagnostic(value) { const text = String(value || '').trim(); return !text || /^(none|n\/a)$/i.test(text) ? '' : text; }
-    function renderFees() { cards.forEach(card => { const data = providerFees[card.dataset.provider]; if (!data || card.querySelector('[data-fees]')) return; const host = card.querySelector('.provider-body > div:first-child'); if (!host) return; const box = document.createElement('div'); box.className = 'fees'; box.dataset.fees = 'true'; box.innerHTML = '<b>Комиссии</b><span>Ввод: ' + escapeHtml(data.in.replace(/^Ввод:\\s*/i, '')) + '</span><span>Вывод: ' + escapeHtml(data.out.replace(/^Вывод:\\s*/i, '')) + '</span>' + (data.url ? '<a href=""' + escapeAttr(data.url) + '"" target=""_blank"" rel=""noreferrer"">Проверить актуальные условия</a>' : ''); host.appendChild(box); }); }
+    function renderFees() { cards.forEach(card => { const data = providerFees[card.dataset.provider]; if (!data || card.querySelector('[data-fees]')) return; const host = card.querySelector('.provider-body > div:first-child'); if (!host) return; const box = document.createElement('div'); box.className = 'fees'; box.dataset.fees = 'true'; box.innerHTML = '<b>Комиссии</b><span>Ввод: ' + escapeHtml(data.in.replace(/^Ввод:\s*/i, '')) + '</span><span>Вывод: ' + escapeHtml(data.out.replace(/^Вывод:\s*/i, '')) + '</span>' + (data.url ? '<a href=""' + escapeAttr(data.url) + '"" target=""_blank"" rel=""noreferrer"">Проверить актуальные условия</a>' : ''); host.appendChild(box); }); }
     function health(item) { const connection = cleanDiagnostic(item.connection).toLowerCase(); const error = cleanDiagnostic(item.error); if (!item.enabled) return { title:'Отключено', detail:'Доступно. Площадка отключена.', css:'' }; if (connection === 'connected') return { title:'Подключено', detail:'Доступно. Соединение активно.', css:'connected' }; if (error) return { title:'Включено, ошибка', detail:'Площадка включена, но сейчас не подключилась: ' + error, css:'error' }; if (connection === 'connecting') return { title:'Включено, проверка', detail:'Площадка включена. Выполняется подключение...', css:'' }; return { title:'Включено, нет связи', detail:'Площадка включена. Соединение сейчас не подтверждено' + (connection ? ': ' + connection : '.'), css:'' }; }
-    function donationAlertsInfo() { const card = document.querySelector('[data-provider=donationalerts]'); const state = currentProviderState.donationalerts || {}; const modeInput = card ? card.querySelector('[data-field=authMode]') : null; const idInput = card ? card.querySelector('[data-field=clientId]') : null; const secretInput = card ? card.querySelector('[data-field=clientSecret]') : null; const mode = modeInput ? (modeInput.value || state.authMode || 'own') : (state.authMode || 'own'); const hasClientId = !!(idInput && idInput.value.trim()) || state.clientIdSaved === true; const hasClientSecret = !!(secretInput && secretInput.value.trim()) || state.clientSecretSaved === true; return { card, mode, ready:hasClientId && hasClientSecret }; }
-    function updateDonationAlertsHelp(forceWarning) { const help = document.querySelector('[data-da-help]'); if (!help) return; const info = donationAlertsInfo(); help.className = 'hint' + ((forceWarning || !info.ready) ? ' warning' : ''); help.textContent = info.ready ? 'Ключи своего приложения готовы. Нажмите «Сохранить подключения» или сразу «Авторизовать DonationAlerts».' : 'Сначала создайте приложение DonationAlerts, укажите Redirect URL http://127.0.0.1:8597/donconnect/donationalerts/callback/, затем вставьте Client ID и Client Secret сюда.'; }
-    function applyState(state, refreshInputs) { currentProviderState = state || {}; providerStateLoaded = true; if (saveButton) saveButton.disabled = false; cards.forEach(card => { const key = card.dataset.provider; const item = state && state[key] || {}; const enabled = card.querySelector('[data-enabled]'); if (enabled && refreshInputs !== false) enabled.checked = item.enabled === true; const saved = Object.keys(item).filter(name => name.endsWith('Saved') && item[name] === true).length; const node = card.querySelector('[data-saved]'); if (node) node.textContent = saved ? 'Настройки сохранены' : 'Токен или настройки ещё не сохранены'; const stateView = health(item); const badge = card.querySelector('[data-health]'); if (badge) { badge.textContent = stateView.title; badge.className = 'health ' + stateView.css; } const detail = card.querySelector('[data-health-detail]'); if (detail) detail.textContent = stateView.detail; if (refreshInputs !== false) card.querySelectorAll('[data-field]').forEach(input => { const field = input.dataset.field; if (input.tagName === 'SELECT') { input.value = item[field] || input.dataset.default || input.value || ''; return; } const flag = field + 'Saved'; input.value = ''; input.placeholder = item[flag] ? 'Сохранено, оставьте пустым без изменений' : 'Вставьте значение'; }); }); updateDonationAlertsHelp(false); }
-    function payload() { if (!providerStateLoaded) throw new Error('Сначала дождитесь загрузки текущих подключений.'); const providers = {}; cards.forEach(card => { const item = {}; const enabled = card.querySelector('[data-enabled]'); if (enabled) item.enabled = enabled.checked; card.querySelectorAll('[data-field]').forEach(input => { const value = input.value.trim(); if (value) item[input.dataset.field] = value; }); providers[card.dataset.provider] = item; }); return { providers }; }
+    function donationAlertsInfo() { const card = document.querySelector('[data-provider=donationalerts]'); const state = currentProviderState.donationalerts || {}; const idInput = card ? card.querySelector('[data-field=clientId]') : null; const secretInput = card ? card.querySelector('[data-field=clientSecret]') : null; const hasClientId = !!(idInput && idInput.value.trim()) || state.clientIdSaved === true; const hasClientSecret = !!(secretInput && secretInput.value.trim()) || state.clientSecretSaved === true; return { card, ready:hasClientId && hasClientSecret, connected:state.accessTokenSaved === true && state.enabled === true }; }
+    function updateDonationAlertsHelp(forceWarning) { const help = document.querySelector('[data-da-help]'); const info = donationAlertsInfo(); const setup = document.querySelector('[data-da-setup]'); const connected = document.querySelector('[data-da-connected]'); if (setup) setup.classList.toggle('hidden', info.connected); if (connected) connected.classList.toggle('hidden', !info.connected); if (!help) return; help.className = 'hint' + ((forceWarning || !info.ready) ? ' warning' : ''); help.textContent = info.connected ? 'DonationAlerts подключен. Настройки и токены сохранены локально.' : info.ready ? 'Данные приложения готовы. Нажмите «Авторизовать DonationAlerts».' : 'Выполните четыре шага выше. Redirect URL можно скопировать отдельной кнопкой.'; }
+    function applyState(state, refreshInputs) { currentProviderState = state || {}; providerStateLoaded = true; if (saveButton) saveButton.disabled = false; cards.forEach(card => { const key = card.dataset.provider; const item = state && state[key] || {}; const enabled = card.querySelector('[data-enabled]'); if (enabled && refreshInputs !== false) enabled.checked = item.enabled === true; const saved = Object.keys(item).filter(name => name.endsWith('Saved') && item[name] === true).length; const node = card.querySelector('[data-saved]'); if (node) node.textContent = saved ? 'Настройки сохранены' : 'Токен или настройки ещё не сохранены'; const stateView = health(item); const badge = card.querySelector('[data-health]'); if (badge) { badge.textContent = stateView.title; badge.className = 'health ' + stateView.css; } const detail = card.querySelector('[data-health-detail]'); if (detail) detail.textContent = stateView.detail; if (refreshInputs !== false) card.querySelectorAll('[data-field]').forEach(input => { const field = input.dataset.field; if (input.tagName === 'SELECT') { input.value = item[field] || input.dataset.default || input.value || ''; return; } const flag = field + 'Saved'; input.value = ''; input.placeholder = item[flag] ? 'Сохранено, оставьте пустым без изменений' : (input.getAttribute('placeholder') || 'Вставьте значение'); }); }); updateDonationAlertsHelp(false); }
+    function cardPayload(card) { const item = {}; const enabled = card.querySelector('[data-enabled]'); if (enabled) item.enabled = enabled.checked; card.querySelectorAll('[data-field]').forEach(input => { const value = input.value.trim(); if (value) item[input.dataset.field] = value; }); return { providers:{ [card.dataset.provider]:item } }; }
+    function payload() { if (!providerStateLoaded) throw new Error('Сначала дождитесь загрузки текущих подключений.'); const providers = {}; cards.forEach(card => { if (card.dataset.provider) providers[card.dataset.provider] = cardPayload(card).providers[card.dataset.provider]; }); return { providers }; }
+    function installProviderActions() { cards.forEach(card => { if (!card.dataset.provider) return; const fields = card.querySelector('.fields'); if (!fields || fields.querySelector('[data-provider-actions]')) return; const actions = document.createElement('div'); actions.className = 'provider-actions'; actions.dataset.providerActions = 'true'; actions.innerHTML = '<button type=""button"" class=""primary"" data-save-provider>Сохранить</button><button type=""button"" class=""small-danger"" data-reset-provider>Сбросить ключи и подключение</button>'; fields.appendChild(actions); actions.querySelector('[data-save-provider]').addEventListener('click', () => saveCard(card)); actions.querySelector('[data-reset-provider]').addEventListener('click', () => resetCard(card)); }); }
+    async function saveCard(card) { if (!providerStateLoaded) return; try { statusEl.textContent = 'Сохраняю ' + card.dataset.provider + '...'; applyState(await json('/donconnect/api/provider-settings', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(cardPayload(card)) }), true); statusEl.textContent = 'Настройки площадки сохранены'; setTimeout(() => load(false), 1200); } catch (error) { statusEl.textContent = error.message; } }
+    async function resetCard(card) { const key = card.dataset.provider; if (!confirm('Удалить сохранённые ключи и заново подключить эту площадку? Остальные площадки не изменятся.')) return; try { statusEl.textContent = 'Сбрасываю подключение...'; applyState(await json('/donconnect/api/provider-reset', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({ provider:key }) }), true); statusEl.textContent = 'Подключение сброшено'; card.open = true; if (key === 'donationalerts') window.open('https://www.donationalerts.com/application/clients', '_blank', 'noopener'); } catch (error) { statusEl.textContent = error.message; } }
+    async function copySetupValue(id) { const node = document.getElementById(id); if (!node) return; const value = node.textContent.trim(); try { await navigator.clipboard.writeText(value); statusEl.textContent = 'URL скопирован'; } catch { window.prompt('Скопируйте URL:', value); } }
     async function load(refreshInputs) { try { applyState(await json('/donconnect/api/provider-settings', { cache:'no-store' }), refreshInputs); } catch (error) { if (!providerStateLoaded && saveButton) saveButton.disabled = true; statusEl.textContent = (providerStateLoaded ? '' : 'Не удалось загрузить текущие подключения: ') + error.message; } }
     saveButton.addEventListener('click', async () => { if (!providerStateLoaded) { statusEl.textContent = 'Сначала дождитесь загрузки текущих подключений.'; return; } try { saveButton.disabled = true; statusEl.textContent = 'Сохраняю и переподключаю площадки...'; applyState(await json('/donconnect/api/provider-settings', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload()) }), true); statusEl.textContent = 'Подключения сохранены'; setTimeout(() => load(false), 1500); } catch (error) { statusEl.textContent = error.message; } finally { saveButton.disabled = !providerStateLoaded; } });
-    document.getElementById('authorizeDa').addEventListener('click', async () => { try { if (!providerStateLoaded) { statusEl.textContent = 'Сначала дождитесь загрузки текущих подключений.'; return; } const info = donationAlertsInfo(); if (!info.ready) { if (info.card) info.card.open = true; updateDonationAlertsHelp(true); statusEl.textContent = 'Сначала создайте приложение DonationAlerts и вставьте Client ID + Client Secret.'; return; } statusEl.textContent = 'Сохраняю DonationAlerts и открываю авторизацию...'; applyState(await json('/donconnect/api/provider-settings', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload()) }), true); statusEl.textContent = 'Завершите авторизацию DonationAlerts в открывшемся окне...'; const result = await json('/donconnect/api/provider-authorize-donationalerts', { method:'POST', headers:{'Content-Type':'application/json'}, body:'{}' }); applyState(result, true); statusEl.textContent = result.authorized ? 'DonationAlerts подключен' : 'Авторизация DonationAlerts не завершена'; } catch (error) { statusEl.textContent = error.message; } });
+    document.getElementById('authorizeDa').addEventListener('click', async () => { try { if (!providerStateLoaded) { statusEl.textContent = 'Сначала дождитесь загрузки текущих подключений.'; return; } const info = donationAlertsInfo(); if (!info.ready) { if (info.card) info.card.open = true; updateDonationAlertsHelp(true); statusEl.textContent = 'Сначала создайте приложение DonationAlerts и вставьте Client ID + Client Secret.'; return; } statusEl.textContent = 'Сохраняю DonationAlerts и открываю авторизацию...'; applyState(await json('/donconnect/api/provider-settings', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(cardPayload(info.card)) }), true); statusEl.textContent = 'Завершите авторизацию DonationAlerts в открывшемся окне...'; const result = await json('/donconnect/api/provider-authorize-donationalerts', { method:'POST', headers:{'Content-Type':'application/json'}, body:'{}' }); applyState(result, true); statusEl.textContent = result.authorized ? 'DonationAlerts подключен' : 'Авторизация DonationAlerts не завершена'; } catch (error) { statusEl.textContent = error.message; } });
+    document.getElementById('authorizeStreamlabs').addEventListener('click', async () => { const card = document.querySelector('[data-provider=streamlabs]'); try { if (!providerStateLoaded || !card) return; statusEl.textContent = 'Сохраняю Streamlabs и открываю авторизацию...'; applyState(await json('/donconnect/api/provider-settings', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(cardPayload(card)) }), true); const state = currentProviderState.streamlabs || {}; if (!state.clientIdSaved || !state.clientSecretSaved) throw new Error('Сначала вставьте Client ID и Client Secret приложения Streamlabs.'); statusEl.textContent = 'Завершите авторизацию Streamlabs в открывшемся окне...'; const result = await json('/donconnect/api/provider-authorize-streamlabs', { method:'POST', headers:{'Content-Type':'application/json'}, body:'{}' }); applyState(result, true); statusEl.textContent = result.authorized ? 'Streamlabs подключен' : 'Авторизация Streamlabs не завершена'; } catch (error) { statusEl.textContent = error.message; } });
     document.querySelectorAll('[data-provider=donationalerts] [data-field]').forEach(input => input.addEventListener('input', () => updateDonationAlertsHelp(false)));
-    renderFees(); load(true); setInterval(() => load(false), 5000);
+    document.querySelectorAll('[data-copy-target]').forEach(button => button.addEventListener('click', () => copySetupValue(button.dataset.copyTarget)));
+    installProviderActions(); renderFees(); load(true); setInterval(() => load(false), 5000);
   </script>
 </body>
 </html>";
@@ -10792,9 +11435,9 @@ public class DonConnectWidgetServer
   </style>
 </head>
 <body>
-  <header><div class=""brand-title""><h1>DonConnect Editors</h1><span class=""version-badge"">0.13.0-beta.3.16</span></div><div class=""header-actions""><a class=""header-link"" id=""providersLink"" href=""/donconnect/providers"">Providers</a><label class=""language""><span id=""languageLabel"">Language</span><select id=""languageSelect""><option value=""en"">English</option><option value=""ru"">&#1056;&#1091;&#1089;&#1089;&#1082;&#1080;&#1081;</option><option value=""uk"">&#1059;&#1082;&#1088;&#1072;&#1111;&#1085;&#1089;&#1100;&#1082;&#1072;</option></select></label></div></header>  <main>
+  <header><div class=""brand-title""><h1>DonConnect Editors</h1><span class=""version-badge"">0.13.0-beta.3.19</span></div><div class=""header-actions""><a class=""header-link"" id=""providersLink"" href=""/donconnect/providers"">Providers</a><label class=""language""><span id=""languageLabel"">Language</span><select id=""languageSelect""><option value=""en"">English</option><option value=""ru"">&#1056;&#1091;&#1089;&#1089;&#1082;&#1080;&#1081;</option><option value=""uk"">&#1059;&#1082;&#1088;&#1072;&#1111;&#1085;&#1089;&#1100;&#1082;&#1072;</option></select></label></div></header>  <main>
     <section class=""controls"">
-      <nav class=""tabs""><button class=""tab active"" data-tab=""donation"">Donation</button><button class=""tab"" data-tab=""goal"">Goal</button><button class=""tab"" data-tab=""timer"">Timer</button><button class=""tab"" data-tab=""credits"">Credits</button><button class=""tab"" data-tab=""leaderboard"">Leaderboard</button><button class=""tab"" data-tab=""filter"">Blocked</button><button class=""tab"" data-tab=""history"">OBS Dock</button></nav>
+      <nav class=""tabs""><button class=""tab active"" data-tab=""donation"">Donation</button><button class=""tab"" data-tab=""goal"">Goal</button><button class=""tab"" data-tab=""milestones"">Goal milestones</button><button class=""tab"" data-tab=""timer"">Timer</button><button class=""tab"" data-tab=""credits"">Credits</button><button class=""tab"" data-tab=""leaderboard"">Leaderboard</button><button class=""tab"" data-tab=""filter"">Blocked</button><button class=""tab"" data-tab=""history"">OBS Dock</button></nav>
 
       <div class=""pane active"" data-pane=""donation"">
         <fieldset><legend>Donation presets</legend><div class=""presets"" id=""donationPresets""></div></fieldset>
@@ -10835,6 +11478,12 @@ public class DonConnectWidgetServer
         <fieldset><legend>Last donation</legend><label class=""check-row""><input data-overlay=""ShowLastDonor"" type=""checkbox""><span>Show last donor</span></label><label class=""check-row""><input data-overlay=""ShowLastAmount"" type=""checkbox""><span>Show last amount</span></label><label class=""check-row""><input data-overlay=""ShowLastPlatform"" type=""checkbox""><span>Show last platform</span></label><label><span>Last donation font</span><select data-overlay=""LastDonationFontFamily"" data-font-select></select></label><label><span>Last donation size</span><div class=""row""><input data-overlay=""LastDonationFontSize"" type=""range"" min=""8"" max=""64""><input data-overlay=""LastDonationFontSize"" type=""number""></div></label><label><span>Last donation align</span><select data-overlay=""LastDonationTextAlign""><option value=""left"">Left</option><option value=""center"">Center</option><option value=""right"">Right</option></select></label></fieldset>
         <fieldset><legend>Connected services</legend><label class=""check-row""><input data-overlay=""ShowServices"" type=""checkbox""><span>Show connected services</span></label><label><span>Services title</span><input data-overlay=""ServicesTitle"" type=""text""></label><label><span>Providers font</span><select data-overlay=""ServicesFontFamily"" data-font-select></select></label><label><span>Services align</span><select data-overlay=""ServicesTextAlign""><option value=""left"">Left</option><option value=""center"">Center</option><option value=""right"">Right</option></select></label><label><span>Services size</span><div class=""row""><input data-overlay=""ServicesFontSize"" type=""range"" min=""8"" max=""64""><input data-overlay=""ServicesFontSize"" type=""number""></div></label><p class=""note"">Only enabled providers are shown. Clear a checkbox to hide a provider from Goal.</p><div id=""serviceToggles"" class=""compact-grid""></div></fieldset>
         <fieldset id=""goalDeadlineSection"" data-direct-section=""goalDeadline""><legend>Goal deadline timer</legend><label class=""check-row""><input data-overlay=""GoalDeadlineEnabled"" type=""checkbox""><span>Show goal deadline timer</span></label><label><span>Timer title</span><input data-overlay=""GoalDeadlineTitle"" type=""text""></label><label><span>End date and time</span><input data-overlay=""GoalDeadlineEndsAt"" type=""datetime-local"" step=""1""></label><div class=""compact-grid""><label><span>Days</span><input id=""goalDeadlineDays"" type=""number"" min=""0"" step=""1"" value=""0""></label><label><span>Hours</span><input id=""goalDeadlineHours"" type=""number"" min=""0"" step=""1"" value=""0""></label><label><span>Minutes</span><input id=""goalDeadlineMinutes"" type=""number"" min=""0"" step=""1"" value=""0""></label><label><span>Seconds</span><input id=""goalDeadlineSeconds"" type=""number"" min=""0"" step=""1"" value=""0""></label></div><div class=""buttons""><button type=""button"" id=""goalDeadlineSetDuration"">Set from now</button><button type=""button"" id=""goalDeadlineExtendDuration"">Extend</button><button type=""button"" id=""goalDeadlineStop"">Turn off</button></div><label><span>Expired text</span><input data-overlay=""GoalDeadlineExpiredText"" type=""text""></label><label class=""check-row""><input data-overlay=""GoalDeadlineShowDate"" type=""checkbox""><span>Show end date</span></label><label><span>Timer font</span><select data-overlay=""GoalDeadlineFontFamily"" data-font-select></select></label><label><span>Timer size</span><div class=""row""><input data-overlay=""GoalDeadlineFontSize"" type=""range"" min=""8"" max=""96""><input data-overlay=""GoalDeadlineFontSize"" type=""number""></div></label><label><span>Timer align</span><select data-overlay=""GoalDeadlineTextAlign""><option value=""left"">Left</option><option value=""center"">Center</option><option value=""right"">Right</option></select></label><label><span>Timer X</span><div class=""row""><input data-overlay=""GoalDeadlineX"" type=""range"" min=""-800"" max=""800""><input data-overlay=""GoalDeadlineX"" type=""number""></div></label><label><span>Timer Y</span><div class=""row""><input data-overlay=""GoalDeadlineY"" type=""range"" min=""-600"" max=""600""><input data-overlay=""GoalDeadlineY"" type=""number""></div></label><label><span>Timer width</span><div class=""row""><input data-overlay=""GoalDeadlineWidth"" type=""range"" min=""0"" max=""1600""><input data-overlay=""GoalDeadlineWidth"" type=""number""></div></label><label><span>Timer height</span><div class=""row""><input data-overlay=""GoalDeadlineHeight"" type=""range"" min=""0"" max=""1000""><input data-overlay=""GoalDeadlineHeight"" type=""number""></div></label><label><span>Timer rotation</span><div class=""row""><input data-overlay=""GoalDeadlineRotation"" type=""range"" min=""-180"" max=""180""><input data-overlay=""GoalDeadlineRotation"" type=""number""></div></label><p class=""note"" id=""goalDeadlineNote"">This timer shows when the fundraising goal ends. It does not add or remove time from the donation timer.</p></fieldset>
+      </div>
+
+      <div class=""pane"" data-pane=""milestones"">
+        <fieldset><legend>Goal milestones</legend><label class=""check-row""><input data-overlay=""MilestonesEnabled"" type=""checkbox""><span>Enable milestone widget</span></label><label><span>Widget title</span><input data-overlay=""MilestonesTitle"" type=""text""></label><div class=""compact-grid""><label><span>Current goal amount</span><input data-overlay=""GoalCurrent"" type=""number"" step=""0.01""></label><label><span>Final goal</span><input data-overlay=""GoalTarget"" type=""number"" step=""0.01""></label></div><label><span>Currency</span><input data-overlay=""GoalCurrency"" type=""text""></label><label><span>Layout</span><select data-overlay=""MilestonesLayout""><option value=""both"">Progress bar and list</option><option value=""bar"">Progress bar only</option><option value=""list"">List only</option></select></label><label class=""check-row""><input data-overlay=""MilestonesShowAmounts"" type=""checkbox""><span>Show milestone amounts</span></label><label class=""check-row""><input data-overlay=""MilestonesOnlyCompleted"" type=""checkbox""><span>Show only completed items in the list</span></label></fieldset>
+        <fieldset><legend>Milestone list</legend><p class=""note"">Add up to 10 stages. They are sorted automatically by amount and marked complete when the shared goal reaches them.</p><div id=""milestoneRows""></div><button type=""button"" id=""addMilestone"">Add milestone</button></fieldset>
+        <fieldset><legend>Milestone appearance</legend><label><span>Font</span><select data-overlay=""MilestonesFontFamily"" data-font-select></select></label><label><span>Width</span><div class=""row""><input data-overlay=""MilestonesWidth"" type=""range"" min=""320"" max=""1920""><input data-overlay=""MilestonesWidth"" type=""number""></div></label><label><span>Height</span><div class=""row""><input data-overlay=""MilestonesHeight"" type=""range"" min=""160"" max=""1080""><input data-overlay=""MilestonesHeight"" type=""number""></div></label><label><span>Padding</span><div class=""row""><input data-overlay=""MilestonesPadding"" type=""range"" min=""0"" max=""120""><input data-overlay=""MilestonesPadding"" type=""number""></div></label><label><span>Border radius</span><div class=""row""><input data-overlay=""MilestonesBorderRadius"" type=""range"" min=""0"" max=""120""><input data-overlay=""MilestonesBorderRadius"" type=""number""></div></label><label><span>Title size</span><div class=""row""><input data-overlay=""MilestonesTitleSize"" type=""range"" min=""12"" max=""120""><input data-overlay=""MilestonesTitleSize"" type=""number""></div></label><label><span>Text size</span><div class=""row""><input data-overlay=""MilestonesFontSize"" type=""range"" min=""10"" max=""72""><input data-overlay=""MilestonesFontSize"" type=""number""></div></label><label><span>Background opacity</span><div class=""row""><input data-overlay=""MilestonesOpacity"" type=""range"" min=""0"" max=""1"" step=""0.01""><input data-overlay=""MilestonesOpacity"" type=""number"" min=""0"" max=""1"" step=""0.01""></div></label><label class=""color-row""><span>Background</span><input data-overlay=""MilestonesBackgroundColor"" type=""color""></label><label class=""color-row""><span>Empty track</span><input data-overlay=""MilestonesTrackColor"" type=""color""></label><label class=""color-row""><span>Completed</span><input data-overlay=""MilestonesCompletedColor"" type=""color""></label><label class=""color-row""><span>Pending</span><input data-overlay=""MilestonesPendingColor"" type=""color""></label><label class=""color-row""><span>Text</span><input data-overlay=""MilestonesTextColor"" type=""color""></label></fieldset>
       </div>
 
       <div class=""pane"" data-pane=""timer"">
@@ -10879,7 +11528,7 @@ public class DonConnectWidgetServer
     let donation = {}; let overlay = {}; let credits = {}; let leaderboard = {}; let contentFilter = {}; let fonts = cloneFontCatalog(fallbackFonts); let speechVoices = { items:[] }; let alertMedia = { items:[], directory:'', maxUploadBytes:33554432 };
     const editorUndo = []; const editorUndoLimit = 10; let controlUndoArmed = new WeakSet();
     let creditsTestMode = false;
-    const urls = { donation:'/donconnect/widget', history:'/donconnect/dock', goal:'/donconnect/goal', timer:'/donconnect/timer', credits:'/donconnect/credits', leaderboard:'/donconnect/leaderboard', filter:'/donconnect/widget' };
+    const urls = { donation:'/donconnect/widget', history:'/donconnect/dock', goal:'/donconnect/goal', milestones:'/donconnect/milestones', timer:'/donconnect/timer', credits:'/donconnect/credits', leaderboard:'/donconnect/leaderboard', filter:'/donconnect/widget' };
     const serviceNames = ['DonationAlerts','StreamElements','Streamlabs','DonatePay RU','DonatePay EU','Donate.Stream','deStream','DonateX.gg','ODA','Generic API'];
     const donationDefaults = { Width:680, Height:360, BorderRadius:18, Padding:26, FontSize:28, Opacity:.88, BackgroundColor:'#10131a', TextColor:'#f8fbff', AccentColor:'#35d07f', AnimationDuration:650, EntryAnimationDuration:650, ExitAnimationDuration:650, FontFamily:'Segoe UI', DonorFontFamily:'', AmountFontFamily:'', MessageFontFamily:'', PlatformFontFamily:'', DonorFontSize:28, AmountFontSize:25, MessageFontSize:20, PlatformFontSize:16, DonorTemplate:'{donor}', AmountTemplate:'{amount} {currency}', MessageTemplate:'{message}', PlatformTemplate:'{platform}', ShowBackground:true, ShowProgressBar:false, ShowDonor:true, ShowAmount:true, ShowMessage:true, ShowPlatform:true, ShowMedia:true, DisplayDuration:9000, EntryAnimation:'fade', ExitAnimation:'fade', TextAnimation:'fade', MediaFile:'', SoundFile:'', TextSoundFile:'', MediaFit:'contain', MediaPlacement:'above', MediaWidth:260, MediaHeight:170, MediaX:0, MediaY:0, MediaRotation:0, ShowDecorImage:false, DecorImageFile:'', DecorImageFit:'contain', DecorImageWidth:220, DecorImageHeight:160, DecorImageX:0, DecorImageY:0, DecorImageRotation:0, TextAlign:'center', DonorX:0, DonorY:0, DonorWidth:0, DonorHeight:0, DonorRotation:0, AmountX:0, AmountY:0, AmountWidth:0, AmountHeight:0, AmountRotation:0, MessageX:0, MessageY:0, MessageWidth:0, MessageHeight:0, MessageRotation:0, PlatformX:0, PlatformY:0, PlatformWidth:0, PlatformHeight:0, PlatformRotation:0, SoundVolume:75, TextSoundVolume:45, SpeakDonation:false, SpeechReadDonor:true, SpeechReadAmount:true, SpeechReadPlatform:true, SpeechReadMessage:true, SpeechVoice:'', SpeechRate:1, SpeechPitch:1, SpeechVolume:85, VideoMuted:true, AlertRules:[], LayerOrder:['background','decor','media','donor','amount','message','platform'], PresetName:'Minimal Dark', Language:'en' };
     const overlayDefaults = { Mode:'both', GoalEnabled:true, GoalHeaderTitle:'Goal', GoalTitle:'Goal', GoalCurrent:'0', GoalTarget:'10000', GoalCurrency:'RUB', GoalDeadlineEnabled:false, GoalDeadlineTitle:'Сбор закончится через', GoalDeadlineEndsAt:'', GoalDeadlineExpiredText:'Сбор завершен', GoalDeadlineShowDate:true, GoalDeadlineFontFamily:'', GoalDeadlineFontSize:18, GoalDeadlineTextAlign:'center', GoalDeadlineX:0, GoalDeadlineY:0, GoalDeadlineWidth:0, GoalDeadlineHeight:0, GoalDeadlineRotation:0, TimerEnabled:false, TimerHeaderTitle:'Timer', TimerTitle:'Timer', TimerSubtitle:'', TimerMode:'countdown', TimerStartSeconds:'0', TimerUnitAmount:'100', TimerSecondsPerUnit:'60', TimerMaxSeconds:'0', TimerCurrency:'RUB', TimerShowServices:false, TimerShowConversion:true, TimerX:0, TimerY:0, TimerWidth:680, TimerHeight:0, TimerRotation:0, TimerHeaderX:0, TimerHeaderY:0, TimerHeaderWidth:0, TimerHeaderHeight:0, TimerHeaderRotation:0, TimerTitleX:0, TimerTitleY:0, TimerTitleWidth:0, TimerTitleHeight:0, TimerTitleRotation:0, TimerSubtitleX:0, TimerSubtitleY:0, TimerSubtitleWidth:0, TimerSubtitleHeight:0, TimerSubtitleRotation:0, TimerValueX:0, TimerValueY:0, TimerValueWidth:0, TimerValueHeight:0, TimerValueRotation:0, TimerMetaX:0, TimerMetaY:0, TimerMetaWidth:0, TimerMetaHeight:0, TimerMetaRotation:0, TimerConversionX:0, TimerConversionY:0, TimerConversionWidth:0, TimerConversionHeight:0, TimerConversionRotation:0, TimerTextAlign:'center', Width:920, PanelHeight:0, BorderRadius:22, BarRadius:22, Padding:22, TitleSize:30, ValueSize:42, LabelSize:17, MetaSize:17, Opacity:.94, ContainerOpacity:.94, BarOpacity:1, ShowPanelBackground:true, ShowGoalBar:true, ShowGoalProgress:true, ShowGoalMeta:true, ShowGoalText:true, ShowGoalValue:true, ShowGoalImage:false, GoalImageDataUrl:'', GoalImageName:'', GoalImageMode:'reveal', GoalImageFit:'contain', GoalImageWidth:680, GoalImageHeight:220, GoalImageX:0, GoalImageY:0, GoalImageRotation:0, GoalBarVisualMode:'bar', GoalFillDirection:'horizontal', GoalBarLength:680, GoalBarX:0, GoalBarY:0, GoalBarRotation:0, ShowDecorImage:false, DecorImageDataUrl:'', DecorImageName:'', DecorImageX:0, DecorImageY:0, DecorImageWidth:220, DecorImageHeight:0, DecorImageRotation:0, ShowTimerDecorImage:false, TimerDecorImageDataUrl:'', TimerDecorImageName:'', TimerDecorImageX:0, TimerDecorImageY:0, TimerDecorImageWidth:220, TimerDecorImageHeight:0, TimerDecorImageRotation:0, FontFamily:'Segoe UI', GoalHeaderFontFamily:'', GoalTitleFontFamily:'', GoalValueFontFamily:'', ServicesFontFamily:'', LastDonationFontFamily:'', LastDonationFontSize:14, LastDonationTextAlign:'center', TimerFontFamily:'', TimerHeaderFontFamily:'', TimerTitleFontFamily:'', TimerSubtitleFontFamily:'', TimerValueFontFamily:'', TimerMetaFontFamily:'', TimerConversionFontFamily:'', BackgroundColor:'#10131a', TextColor:'#f8fbff', MutedColor:'#b8c0cc', AccentColor:'#7c3cff', BarColor:'#1e2026', ShowServices:true, ServicesTitle:'Connected providers', ServicesTextAlign:'center', ServicesFontSize:14, HiddenServices:[], GoalLayerOrder:['background','decor','goalBar','goalImage','goalText','goalMeta','goalDeadline','services','last','title'], TimerLayerOrder:['background','decor','title','timerBlock','timerTitle','timerSubtitle','timerValue','timerMeta','timerConversion','services'], ShowLastDonation:true, ShowLastDonor:true, ShowLastAmount:true, ShowLastPlatform:true, Bare:false, GoalFormat:'amount', GoalBarWidth:100, GoalBarHeight:84, GoalBarAlign:'center', GoalTextPlacement:'inside', GoalTextAlign:'center', GoalTextOffsetX:0, GoalTextOffsetY:0, GoalTextWidth:0, GoalTextHeight:0, GoalTextRotation:0, TitleX:0, TitleY:0, TitleWidth:0, TitleHeight:0, TitleRotation:0, GoalMetaX:0, GoalMetaY:0, GoalMetaWidth:0, GoalMetaHeight:0, GoalMetaRotation:0, ServicesX:0, ServicesY:0, ServicesWidth:0, ServicesHeight:0, ServicesRotation:0, LastDonationX:0, LastDonationY:0, LastDonationWidth:0, LastDonationHeight:0, LastDonationRotation:0 };
@@ -10962,6 +11611,10 @@ public class DonConnectWidgetServer
     Object.assign(i18n.en, { rollSeconds:'Credits speed', lockCreditsSpeed:'Do not speed up long credits', creditsSpeedAuto:'Move the slider right to make credits faster. With the checkbox off, long credits automatically speed up to fit the screen.', slideAnimation:'Slide animation', monthTop:'Top this month', weekTop:'Top this week', streamTop:'Top this stream', textSoundVolume:'Text sound volume' });
     Object.assign(i18n.ru, { rollSeconds:'Скорость титров', lockCreditsSpeed:'Не ускорять длинные титры', creditsSpeedAuto:'Чем правее ползунок, тем быстрее идут титры. Если галочка выключена, длинные титры автоматически ускоряются, чтобы помещаться в общий показ.', slideAnimation:'Анимация смены', monthTop:'Топ за месяц', weekTop:'Топ за неделю', streamTop:'Топ за стрим', textSoundVolume:'Громкость звука текста' });
     Object.assign(i18n.uk, { rollSeconds:'Швидкість титрів', lockCreditsSpeed:'Не прискорювати довгі титри', creditsSpeedAuto:'Що правіше повзунок, то швидше йдуть титри. Якщо позначку вимкнено, довгі титри автоматично пришвидшуються, щоб поміститися в загальний показ.', slideAnimation:'Анімація зміни', monthTop:'Топ за місяць', weekTop:'Топ за тиждень', streamTop:'Топ за стрім', textSoundVolume:'Гучність звуку тексту' });
+    Object.assign(overlayDefaults, { MilestonesEnabled:false, MilestonesTitle:'Goal milestones', MilestonesLayout:'both', MilestonesShowAmounts:true, MilestonesOnlyCompleted:false, MilestonesWidth:1000, MilestonesHeight:420, MilestonesPadding:28, MilestonesBorderRadius:18, MilestonesTitleSize:32, MilestonesFontSize:18, MilestonesOpacity:.94, MilestonesFontFamily:'', MilestonesBackgroundColor:'#10131a', MilestonesTrackColor:'#262b35', MilestonesCompletedColor:'#35d07f', MilestonesPendingColor:'#77808f', MilestonesTextColor:'#f8fbff', Milestones:[{Amount:'1000',Title:'Karaoke'},{Amount:'2500',Title:'Movie night'},{Amount:'5000',Title:'Cooking stream'},{Amount:'10000',Title:'Grand finale'}] });
+    Object.assign(i18n.en, { milestones:'Goal milestones', milestoneEditor:'Milestone widget', milestoneList:'Milestone list', milestoneLook:'Milestone appearance', milestoneAmount:'Amount', milestoneName:'Milestone name', newMilestone:'New milestone', addMilestone:'Add milestone', enableMilestones:'Enable milestone widget', milestoneTitle:'Widget title', milestoneCurrent:'Current goal amount', milestoneTarget:'Final goal', milestoneLayout:'Layout', milestoneShowAmounts:'Show milestone amounts', milestoneOnlyCompleted:'Show only completed items in the list', milestoneFont:'Font', milestoneWidth:'Width', milestoneHeight:'Height', milestonePadding:'Padding', milestoneRadius:'Border radius', milestoneTitleSize:'Title size', milestoneFontSize:'Text size', milestoneOpacity:'Background opacity', milestoneBackground:'Background', milestoneTrack:'Empty track', milestoneCompleted:'Completed', milestonePending:'Pending', milestoneText:'Text' });
+    Object.assign(i18n.ru, { milestones:'Этапы цели', milestoneEditor:'Виджет этапов цели', milestoneList:'Список этапов', milestoneLook:'Внешний вид этапов', milestoneAmount:'Сумма', milestoneName:'Название этапа', newMilestone:'Новый этап', addMilestone:'Добавить этап', enableMilestones:'Включить виджет этапов', milestoneTitle:'Заголовок виджета', milestoneCurrent:'Текущая сумма цели', milestoneTarget:'Финальная цель', milestoneLayout:'Вид', milestoneShowAmounts:'Показывать суммы этапов', milestoneOnlyCompleted:'В списке показывать только выполненные', milestoneFont:'Шрифт', milestoneWidth:'Ширина', milestoneHeight:'Высота', milestonePadding:'Отступы', milestoneRadius:'Радиус углов', milestoneTitleSize:'Размер заголовка', milestoneFontSize:'Размер текста', milestoneOpacity:'Прозрачность фона', milestoneBackground:'Фон', milestoneTrack:'Пустая полоса', milestoneCompleted:'Выполнено', milestonePending:'Не выполнено', milestoneText:'Текст' });
+    Object.assign(i18n.uk, { milestones:'Етапи цілі', milestoneEditor:'Віджет етапів цілі', milestoneList:'Список етапів', milestoneLook:'Вигляд етапів', milestoneAmount:'Сума', milestoneName:'Назва етапу', newMilestone:'Новий етап', addMilestone:'Додати етап', enableMilestones:'Увімкнути віджет етапів', milestoneTitle:'Заголовок віджета', milestoneCurrent:'Поточна сума цілі', milestoneTarget:'Фінальна ціль', milestoneLayout:'Вигляд', milestoneShowAmounts:'Показувати суми етапів', milestoneOnlyCompleted:'У списку показувати лише виконані', milestoneFont:'Шрифт', milestoneWidth:'Ширина', milestoneHeight:'Висота', milestonePadding:'Відступи', milestoneRadius:'Радіус кутів', milestoneTitleSize:'Розмір заголовка', milestoneFontSize:'Розмір тексту', milestoneOpacity:'Прозорість фону', milestoneBackground:'Фон', milestoneTrack:'Порожня смуга', milestoneCompleted:'Виконано', milestonePending:'Не виконано', milestoneText:'Текст' });
     boot();
     async function boot() {
       try {
@@ -11011,6 +11664,10 @@ public class DonConnectWidgetServer
     async function fetchJson(url, fallback) { try { const response = await fetch(url, { cache:'no-store' }); return response && response.ok ? await response.json() : fallback; } catch (error) { console.error(error); return fallback; } }
     function safeRun(fn) { try { return fn(); } catch (error) { console.error(error); showStatus('Editor error: ' + (error && error.message ? error.message : error)); return null; } }
     function setHtml(id, html) { const el = document.getElementById(id); if (el) el.innerHTML = html; }
+    function renderMilestoneRows() { const box = document.getElementById('milestoneRows'); if (!box) return; if (!Array.isArray(overlay.Milestones)) overlay.Milestones = []; box.innerHTML = overlay.Milestones.slice(0,10).map((item,index) => `<div class='rule-card' data-milestone-index='${index}'><div class='compact-grid'><label><span>${escapeHtml(t('milestoneAmount'))}</span><input data-milestone-key='Amount' type='number' min='0.01' step='0.01' value='${escapeAttr(item.Amount ?? item.amount ?? '')}'></label><label><span>${escapeHtml(t('milestoneName'))}</span><input data-milestone-key='Title' type='text' maxlength='120' value='${escapeAttr(item.Title ?? item.title ?? '')}'></label></div><button type='button' class='danger' data-delete-milestone>${escapeHtml(t('deleteRow'))}</button></div>`).join(''); const add = document.getElementById('addMilestone'); if (add) add.disabled = overlay.Milestones.length >= 10; }
+    function addGoalMilestone() { if (!Array.isArray(overlay.Milestones)) overlay.Milestones = []; if (overlay.Milestones.length >= 10) return; captureUndo('overlay'); const previous = overlay.Milestones.length ? Number(overlay.Milestones[overlay.Milestones.length - 1].Amount || 0) : 0; overlay.Milestones.push({ Amount:String(previous > 0 ? previous + 1000 : 1000), Title:t('newMilestone') }); renderMilestoneRows(); sendPreview(); }
+    function updateGoalMilestone(event) { const input = event.target.closest('[data-milestone-key]'); const row = event.target.closest('[data-milestone-index]'); if (!input || !row || !Array.isArray(overlay.Milestones)) return; const item = overlay.Milestones[Number(row.dataset.milestoneIndex)]; if (!item) return; item[input.dataset.milestoneKey] = input.dataset.milestoneKey === 'Amount' ? String(input.value || '') : input.value; sendPreview(); }
+    function deleteGoalMilestone(event) { const button = event.target.closest('[data-delete-milestone]'); const row = event.target.closest('[data-milestone-index]'); if (!button || !row || !Array.isArray(overlay.Milestones)) return; captureUndo('overlay'); overlay.Milestones.splice(Number(row.dataset.milestoneIndex),1); renderMilestoneRows(); sendPreview(); }
     function bind() {
       const languageSelect = document.getElementById('languageSelect');
       if (languageSelect) {
@@ -11037,6 +11694,8 @@ public class DonConnectWidgetServer
       const importFile = document.getElementById('importSettingsFile'); if (importFile) importFile.addEventListener('change', importSettings);
       const resetLeaderboard = document.getElementById('resetLeaderboardData'); if (resetLeaderboard) resetLeaderboard.addEventListener('click', resetLeaderboardData);
       const addLeaderboard = document.getElementById('addLeaderboardEntry'); if (addLeaderboard) addLeaderboard.addEventListener('click', addLeaderboardEntry);
+      const addMilestone = document.getElementById('addMilestone'); if (addMilestone) addMilestone.addEventListener('click', addGoalMilestone);
+      const milestoneRows = document.getElementById('milestoneRows'); if (milestoneRows) { milestoneRows.addEventListener('input', updateGoalMilestone); milestoneRows.addEventListener('change', updateGoalMilestone); milestoneRows.addEventListener('click', deleteGoalMilestone); }
       const openMedia = document.getElementById('openAlertMedia'); if (openMedia) openMedia.addEventListener('click', openAlertMedia);
       const openLogs = document.getElementById('openDonationLogs'); if (openLogs) openLogs.addEventListener('click', openDonationLogs);
       const customTest = document.getElementById('sendCustomTest'); if (customTest) customTest.addEventListener('click', sendCustomTest);
@@ -11062,8 +11721,8 @@ public class DonConnectWidgetServer
     function creditsPresetText(language, name) { const packs = { en:{ standard:{ Title:'Thanks for watching', Subtitle:'Today with us', Outro:'See you next stream', SectionTitle:'Donations' }, party:{ Title:'What a stream!', Subtitle:'The wonderful people who made it happen', Outro:'See you next time!', SectionTitle:'Donation heroes' } }, ru:{ standard:{ Title:'Спасибо за стрим', Subtitle:'Сегодня с нами', Outro:'До следующего стрима', SectionTitle:'Донаты' }, party:{ Title:'Вот это был стрим!', Subtitle:'Люди, которые сделали этот эфир', Outro:'До скорой встречи!', SectionTitle:'Герои донатов' } }, uk:{ standard:{ Title:'Дякую за стрім', Subtitle:'Сьогодні з нами', Outro:'До наступного стріму', SectionTitle:'Донати' }, party:{ Title:'Оце був стрім!', Subtitle:'Люди, які зробили цей ефір', Outro:'До зустрічі!', SectionTitle:'Герої донатів' } } }; const pack = packs[normalizeLanguage(language)] || packs.en; return Object.assign({}, name === 'Pixel Party' ? pack.party : pack.standard); }
     function camelToDash(value) { return String(value).replace(/[A-Z]/g, ch => '-' + ch.toLowerCase()); }
     function bindLive(selector, name) { document.querySelectorAll(selector).forEach(el => { const handler = () => { if (!controlUndoArmed.has(el)) { captureUndo(name); controlUndoArmed.add(el); } update(name === 'donation' ? donation : name === 'overlay' ? overlay : name === 'credits' ? credits : name === 'leaderboard' ? leaderboard : contentFilter, el, name); }; const disarm = () => controlUndoArmed.delete(el); el.addEventListener('input', handler); el.addEventListener('change', event => { handler(event); disarm(); }); el.addEventListener('blur', disarm); }); }
-    function historyStore(name) { if (name === 'donation' || name === 'history') return donation; if (name === 'overlay' || name === 'goal' || name === 'timer') return overlay; if (name === 'credits') return credits; if (name === 'leaderboard') return leaderboard; return contentFilter; }
-    function historyScope(name) { if (name === 'history') return 'donation'; if (name === 'goal' || name === 'timer') return 'overlay'; return name || active; }
+    function historyStore(name) { if (name === 'donation' || name === 'history') return donation; if (name === 'overlay' || name === 'goal' || name === 'milestones' || name === 'timer') return overlay; if (name === 'credits') return credits; if (name === 'leaderboard') return leaderboard; return contentFilter; }
+    function historyScope(name) { if (name === 'history') return 'donation'; if (name === 'goal' || name === 'milestones' || name === 'timer') return 'overlay'; return name || active; }
     function historyClone(store) { const copy = {}; Object.keys(store || {}).forEach(key => { if (/DataUrl$/i.test(key)) return; const value = store[key]; copy[key] = value && typeof value === 'object' ? JSON.parse(JSON.stringify(value)) : value; }); return copy; }
     function captureUndo(name) { const scope = historyScope(name); const values = historyClone(historyStore(scope)); const serialized = JSON.stringify({ scope, values }); if (editorUndo.length && editorUndo[editorUndo.length - 1].serialized === serialized) return; editorUndo.push({ scope, values, serialized }); if (editorUndo.length > editorUndoLimit) editorUndo.shift(); }
     function undoEditor() { const entry = editorUndo.pop(); if (!entry) { showStatus(t('nothingToUndo')); return; } const target = historyStore(entry.scope); Object.keys(entry.values).forEach(key => target[key] = entry.values[key]); fillAll(); translate(); sendPreview(); setTimeout(enableDirectPreviewEditing, 80); showStatus(t('undoDone')); }
@@ -11125,7 +11784,7 @@ public class DonConnectWidgetServer
       if (timerTests) timerTests.classList.toggle('hidden', active !== 'timer');
       if (active === 'history') loadRecentDonations();
       const size = document.getElementById('obsSize');
-      if (size) size.textContent = t('recommendedObsSize') + ({ donation:'1280 x 720', history:'360 x 600 OBS Dock', goal:'1280 x 520', timer:'1280 x 420', credits:'1920 x 1080', leaderboard:'1280 x 720', filter:'1280 x 720' }[active] || '1280 x 720');
+      if (size) size.textContent = t('recommendedObsSize') + ({ donation:'1280 x 720', history:'360 x 600 OBS Dock', goal:'1280 x 520', milestones:'1280 x 620', timer:'1280 x 420', credits:'1920 x 1080', leaderboard:'1280 x 720', filter:'1280 x 720' }[active] || '1280 x 720');
       const previewUrl = document.getElementById('previewUrl');
       if (previewUrl) previewUrl.value = url;
       document.getElementById('frame').src = previewSrc(active);
@@ -11133,7 +11792,7 @@ public class DonConnectWidgetServer
     }
     function previewSrc(tab) { const mode = tab === 'goal' ? '&mode=goal' : tab === 'timer' ? '&mode=timer' : ''; return urls[tab] + '?preview=1' + mode + '&t=' + Date.now(); }
     function update(store, el, name) { const key = el.dataset[name]; const next = valueOf(el); if (next === null) return; store[key] = next; sync(`[data-${name}=""${key}""]`, store[key]); sendPreview(); }
-    function fillAll() { renderAlertMediaLibrary(); renderAlertRules(); renderServiceToggles(); populateSpeechVoices(); fill('donation', donation); fill('overlay', overlay); fill('credits', credits); fill('leaderboard', leaderboard); fill('filter', contentFilter); renderCreditsSectionRows(); refreshGoalImageName(); hideBaseFontRows(); }
+    function fillAll() { renderAlertMediaLibrary(); renderAlertRules(); renderServiceToggles(); renderMilestoneRows(); populateSpeechVoices(); fill('donation', donation); fill('overlay', overlay); fill('credits', credits); fill('leaderboard', leaderboard); fill('filter', contentFilter); renderCreditsSectionRows(); refreshGoalImageName(); hideBaseFontRows(); }
     function fill(name, store) { document.querySelectorAll(`[data-${name}]`).forEach(el => setValue(el, store[el.dataset[name]])); }
     function valueOf(el) { if (el.type === 'checkbox') return el.checked; return el.type === 'range' || el.type === 'number' ? numberValue(el) : el.value; }
     function setValue(el, value) { if (el.type === 'checkbox') el.checked = value === true || value === 'true'; else { const next = el.matches && el.matches('[data-font-select]') ? cleanFontName(value) : value; if (el.matches && el.matches('[data-font-select]')) ensureFontOption(el, next); el.value = next ?? ''; } }
@@ -11148,7 +11807,7 @@ public class DonConnectWidgetServer
     async function applyGoalDeadlineDuration(extendCurrent) { const seconds = goalDeadlineDurationSeconds(); if (seconds <= 0) { showStatus(t('goalDeadlineEmptyDuration')); return; } captureUndo('overlay'); const now = new Date(); let base = extendCurrent ? parseEditorDeadline(overlay.GoalDeadlineEndsAt) : now; if (!base || base.getTime() <= now.getTime()) base = now; const end = new Date(base.getTime() + seconds * 1000); overlay.GoalDeadlineEndsAt = toDateTimeLocal(end); overlay.GoalDeadlineEnabled = true; sync('[data-overlay=GoalDeadlineEndsAt]', overlay.GoalDeadlineEndsAt); sync('[data-overlay=GoalDeadlineEnabled]', overlay.GoalDeadlineEnabled); await persistGoalDeadline(t('goalDeadlineUpdated')); }
     async function stopGoalDeadline() { captureUndo('overlay'); overlay.GoalDeadlineEnabled = false; sync('[data-overlay=GoalDeadlineEnabled]', false); await persistGoalDeadline(t('goalDeadlineStopped')); }
     function previewOverlaySettings() { if (active !== 'goal') return overlay; const copy = Object.assign({}, overlay); copy.Mode = 'goal'; copy.TimerEnabled = false; copy.TimerShowConversion = false; return copy; }
-    function sendPreview() { const frame = document.getElementById('frame'); if (!frame || !frame.contentWindow) return; if (active === 'donation' || active === 'history' || active === 'filter') frame.contentWindow.postMessage({ type:'settings', settings:donation }, location.origin); if (active === 'goal' || active === 'timer') frame.contentWindow.postMessage({ type:'overlay-settings', settings:previewOverlaySettings() }, location.origin); if (active === 'credits') frame.contentWindow.postMessage({ type:'credits-settings', settings:credits }, location.origin); if (active === 'leaderboard') frame.contentWindow.postMessage({ type:'leaderboard-settings', settings:leaderboard }, location.origin); const refresh = () => { try { if (typeof frame.contentWindow.__dcDirectRefresh === 'function') frame.contentWindow.__dcDirectRefresh(); } catch {} }; requestAnimationFrame(refresh); setTimeout(refresh, 40); setTimeout(refresh, 140); }
+    function sendPreview() { const frame = document.getElementById('frame'); if (!frame || !frame.contentWindow) return; if (active === 'donation' || active === 'history' || active === 'filter') frame.contentWindow.postMessage({ type:'settings', settings:donation }, location.origin); if (active === 'goal' || active === 'milestones' || active === 'timer') frame.contentWindow.postMessage({ type:'overlay-settings', settings:previewOverlaySettings() }, location.origin); if (active === 'credits') frame.contentWindow.postMessage({ type:'credits-settings', settings:credits }, location.origin); if (active === 'leaderboard') frame.contentWindow.postMessage({ type:'leaderboard-settings', settings:leaderboard }, location.origin); const refresh = () => { try { if (typeof frame.contentWindow.__dcDirectRefresh === 'function') frame.contentWindow.__dcDirectRefresh(); } catch {} }; requestAnimationFrame(refresh); setTimeout(refresh, 40); setTimeout(refresh, 140); }
     const layerDefaultsByEditor = {
       donation:['background','decor','media','donor','amount','message','platform'],
       goal:['background','decor','goalBar','goalImage','goalText','goalMeta','goalDeadline','services','last','title'],
@@ -11340,13 +11999,14 @@ public class DonConnectWidgetServer
       doc.addEventListener('pointerdown', documentPointerDown); doc.addEventListener('keydown', documentKeyDown, true); document.addEventListener('keydown', parentKeyDown, true); window.addEventListener('keydown', parentKeyDown, true);
       if (win) { win.__dcDirectRefresh = refreshBox; win.__dcSelectDirectLayer = layerId => { const item = mappings.find(value => value.layerId === layerId); if (item && !visible(item) && item.hideKeys && item.hideKeys.length) { captureUndo(active === 'donation' ? 'donation' : 'overlay'); item.hideKeys.forEach(key => item.store[key] = true); if (active === 'donation') fill('donation', donation); else fill('overlay', overlay); sendPreview(); setTimeout(() => { if (visible(item)) setSelection([item]); else setSelection([]); }, 120); return; } if (item && visible(item)) setSelection([item]); else setSelection([]); }; win.__dcDirectCleanup = () => { doc.removeEventListener('pointerdown', documentPointerDown); doc.removeEventListener('keydown', documentKeyDown, true); document.removeEventListener('keydown', parentKeyDown, true); window.removeEventListener('keydown', parentKeyDown, true); mappings.forEach(item => { if (item.element) item.element.onpointerdown = null; }); win.__dcDirectRefresh = null; win.__dcSelectDirectLayer = null; }; }
     }
-    async function save() { donation.Language = lang; if (active === 'donation' || active === 'history') donation = await post('/donconnect/api/settings', donation); if (active === 'goal' || active === 'timer') overlay = await post('/donconnect/api/overlay-settings', overlay); if (active === 'credits') credits = await post('/donconnect/api/credits-settings', credits); if (active === 'leaderboard') leaderboard = await post('/donconnect/api/leaderboard-settings', leaderboard); if (active === 'filter') contentFilter = await post('/donconnect/api/content-filter-settings', contentFilter); fillAll(); translate(); sendPreview(); setTimeout(enableDirectPreviewEditing, 80); showStatus(t('settingsSaved')); }
+    async function save() { donation.Language = lang; if (active === 'donation' || active === 'history') donation = await post('/donconnect/api/settings', donation); if (active === 'goal' || active === 'milestones' || active === 'timer') overlay = await post('/donconnect/api/overlay-settings', overlay); if (active === 'credits') credits = await post('/donconnect/api/credits-settings', credits); if (active === 'leaderboard') leaderboard = await post('/donconnect/api/leaderboard-settings', leaderboard); if (active === 'filter') contentFilter = await post('/donconnect/api/content-filter-settings', contentFilter); fillAll(); translate(); sendPreview(); setTimeout(enableDirectPreviewEditing, 80); showStatus(t('settingsSaved')); }
     async function post(url, data) { const response = await fetch(url, { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(data) }); const json = await response.json(); if (!response.ok) throw new Error(json && json.error ? json.error : 'Request failed'); return json; }
     const goalResetKeys = ['Mode','PresetName','GoalEnabled','GoalHeaderTitle','GoalTitle','GoalCurrent','GoalTarget','GoalCurrency','GoalFormat','GoalDeadlineEnabled','GoalDeadlineTitle','GoalDeadlineEndsAt','GoalDeadlineExpiredText','GoalDeadlineShowDate','GoalDeadlineFontFamily','GoalDeadlineFontSize','GoalDeadlineTextAlign','GoalDeadlineX','GoalDeadlineY','GoalDeadlineWidth','GoalDeadlineHeight','GoalDeadlineRotation','ShowGoalBar','ShowGoalProgress','ShowGoalMeta','ShowGoalText','ShowGoalValue','ShowGoalImage','GoalImageDataUrl','GoalImageName','GoalImageMode','GoalImageFit','GoalImageWidth','GoalImageHeight','GoalImageX','GoalImageY','GoalImageRotation','GoalBarVisualMode','GoalFillDirection','GoalBarLength','ShowDecorImage','DecorImageDataUrl','DecorImageName','DecorImageX','DecorImageY','DecorImageWidth','DecorImageHeight','DecorImageRotation','GoalHeaderFontFamily','GoalTitleFontFamily','GoalValueFontFamily','ShowServices','ServicesTitle','ServicesTextAlign','ServicesFontSize','ServicesFontFamily','HiddenServices','GoalLayerOrder','ShowLastDonation','ShowLastDonor','ShowLastAmount','ShowLastPlatform','LastDonationFontSize','LastDonationTextAlign','LastDonationFontFamily','Bare','Width','PanelHeight','GoalBarWidth','GoalBarHeight','GoalBarX','GoalBarY','GoalBarRotation','GoalBarAlign','GoalTextPlacement','GoalTextAlign','GoalTextOffsetX','GoalTextOffsetY','GoalTextWidth','GoalTextHeight','GoalTextRotation','TitleX','TitleY','TitleWidth','TitleHeight','TitleRotation','GoalMetaX','GoalMetaY','GoalMetaWidth','GoalMetaHeight','GoalMetaRotation','ServicesX','ServicesY','ServicesWidth','ServicesHeight','ServicesRotation','LastDonationX','LastDonationY','LastDonationWidth','LastDonationHeight','LastDonationRotation'];
+    const milestoneResetKeys = ['MilestonesEnabled','MilestonesTitle','MilestonesLayout','MilestonesShowAmounts','MilestonesOnlyCompleted','MilestonesWidth','MilestonesHeight','MilestonesPadding','MilestonesBorderRadius','MilestonesTitleSize','MilestonesFontSize','MilestonesOpacity','MilestonesFontFamily','MilestonesBackgroundColor','MilestonesTrackColor','MilestonesCompletedColor','MilestonesPendingColor','MilestonesTextColor','Milestones'];
     const timerResetKeys = ['Mode','TimerEnabled','TimerHeaderTitle','TimerTitle','TimerSubtitle','TimerStartSeconds','TimerUnitAmount','TimerSecondsPerUnit','TimerMaxSeconds','TimerCurrency','TimerMode','TimerShowServices','TimerShowConversion','Width','PanelHeight','TimerX','TimerY','TimerWidth','TimerHeight','TimerRotation','TimerHeaderX','TimerHeaderY','TimerHeaderWidth','TimerHeaderHeight','TimerHeaderRotation','TimerTitleX','TimerTitleY','TimerTitleWidth','TimerTitleHeight','TimerTitleRotation','TimerSubtitleX','TimerSubtitleY','TimerSubtitleWidth','TimerSubtitleHeight','TimerSubtitleRotation','TimerValueX','TimerValueY','TimerValueWidth','TimerValueHeight','TimerValueRotation','TimerMetaX','TimerMetaY','TimerMetaWidth','TimerMetaHeight','TimerMetaRotation','TimerConversionX','TimerConversionY','TimerConversionWidth','TimerConversionHeight','TimerConversionRotation','TimerTextAlign','TimerFontFamily','TimerHeaderFontFamily','TimerTitleFontFamily','TimerSubtitleFontFamily','TimerValueFontFamily','TimerMetaFontFamily','TimerConversionFontFamily','ShowTimerDecorImage','TimerDecorImageDataUrl','TimerDecorImageName','TimerDecorImageX','TimerDecorImageY','TimerDecorImageWidth','TimerDecorImageHeight','TimerDecorImageRotation','TimerLayerOrder'];
     function resetKeys(target, defaults, keys) { keys.forEach(key => { if (!Object.prototype.hasOwnProperty.call(defaults, key)) return; const value = defaults[key]; target[key] = value && typeof value === 'object' ? JSON.parse(JSON.stringify(value)) : value; }); }
-    function resetActive() { if (active === 'donation' || active === 'history') donation = Object.assign({}, donationDefaults, { Language:lang }); if (active === 'goal') { resetKeys(overlay, overlayDefaults, goalResetKeys); clearGoalOverlayImages(); } if (active === 'timer') { resetKeys(overlay, overlayDefaults, timerResetKeys); clearTimerOverlayImages(); } if (active === 'credits') { credits = Object.assign({}, creditsDefaults); creditsPaused = false; updateCreditsPauseButton(); restartCreditsPreview(); } if (active === 'leaderboard') leaderboard = Object.assign({}, leaderboardDefaults); if (active === 'filter') contentFilter = Object.assign({}, filterDefaults); fillAll(); translate(); sendPreview(); }
-    async function resetAndSave() { captureUndo(active === 'donation' || active === 'history' ? 'donation' : active === 'goal' || active === 'timer' ? 'overlay' : active); resetActive(); await save(); reloadPreview(); }
+    function resetActive() { if (active === 'donation' || active === 'history') donation = Object.assign({}, donationDefaults, { Language:lang }); if (active === 'goal') { resetKeys(overlay, overlayDefaults, goalResetKeys); clearGoalOverlayImages(); } if (active === 'milestones') resetKeys(overlay, overlayDefaults, milestoneResetKeys); if (active === 'timer') { resetKeys(overlay, overlayDefaults, timerResetKeys); clearTimerOverlayImages(); } if (active === 'credits') { credits = Object.assign({}, creditsDefaults); creditsPaused = false; updateCreditsPauseButton(); restartCreditsPreview(); } if (active === 'leaderboard') leaderboard = Object.assign({}, leaderboardDefaults); if (active === 'filter') contentFilter = Object.assign({}, filterDefaults); fillAll(); translate(); sendPreview(); }
+    async function resetAndSave() { captureUndo(active === 'donation' || active === 'history' ? 'donation' : active === 'goal' || active === 'milestones' || active === 'timer' ? 'overlay' : active); resetActive(); await save(); reloadPreview(); }
     function clearGoalOverlayImages() { overlay.GoalImageDataUrl = ''; overlay.GoalImageName = ''; overlay.ShowGoalImage = false; overlay.DecorImageDataUrl = ''; overlay.DecorImageName = ''; overlay.ShowDecorImage = false; clearFileInput('goalImageFile'); clearFileInput('decorImageFile'); }
     function clearTimerOverlayImages() { overlay.TimerDecorImageDataUrl = ''; overlay.TimerDecorImageName = ''; overlay.ShowTimerDecorImage = false; clearFileInput('timerDecorImageFile'); }
     function clearFileInput(id) { const input = document.getElementById(id); if (input) input.value = ''; }
@@ -11396,6 +12056,7 @@ public class DonConnectWidgetServer
       setText('[data-tab=donation]', t('donation'));
       setText('[data-tab=history]', t('history'));
       setText('[data-tab=goal]', t('goal'));
+      setText('[data-tab=milestones]', t('milestones'));
       setText('[data-tab=timer]', t('timer'));
       setText('[data-tab=credits]', t('credits'));
       setText('[data-tab=leaderboard]', t('leaderboard'));
@@ -11422,6 +12083,31 @@ public class DonConnectWidgetServer
       setLegend('goal', 7, t('lastDonation'));
       setLegend('goal', 8, t('connectedServices'));
       setLegend('goal', 9, t('goalDeadlineTimer'));
+      setLegend('milestones', 1, t('milestoneEditor'));
+      setLegend('milestones', 2, t('milestoneList'));
+      setLegend('milestones', 3, t('milestoneLook'));
+      setLabel('data-overlay', 'MilestonesEnabled', t('enableMilestones'));
+      setLabel('data-overlay', 'MilestonesTitle', t('milestoneTitle'));
+      setLabel('data-overlay', 'GoalCurrent', t('milestoneCurrent'));
+      setLabel('data-overlay', 'GoalTarget', t('milestoneTarget'));
+      setLabel('data-overlay', 'MilestonesLayout', t('milestoneLayout'));
+      setLabel('data-overlay', 'MilestonesShowAmounts', t('milestoneShowAmounts'));
+      setLabel('data-overlay', 'MilestonesOnlyCompleted', t('milestoneOnlyCompleted'));
+      setLabel('data-overlay', 'MilestonesFontFamily', t('milestoneFont'));
+      setLabel('data-overlay', 'MilestonesWidth', t('milestoneWidth'));
+      setLabel('data-overlay', 'MilestonesHeight', t('milestoneHeight'));
+      setLabel('data-overlay', 'MilestonesPadding', t('milestonePadding'));
+      setLabel('data-overlay', 'MilestonesBorderRadius', t('milestoneRadius'));
+      setLabel('data-overlay', 'MilestonesTitleSize', t('milestoneTitleSize'));
+      setLabel('data-overlay', 'MilestonesFontSize', t('milestoneFontSize'));
+      setLabel('data-overlay', 'MilestonesOpacity', t('milestoneOpacity'));
+      setLabel('data-overlay', 'MilestonesBackgroundColor', t('milestoneBackground'));
+      setLabel('data-overlay', 'MilestonesTrackColor', t('milestoneTrack'));
+      setLabel('data-overlay', 'MilestonesCompletedColor', t('milestoneCompleted'));
+      setLabel('data-overlay', 'MilestonesPendingColor', t('milestonePending'));
+      setLabel('data-overlay', 'MilestonesTextColor', t('milestoneText'));
+      setText('#addMilestone', t('addMilestone'));
+      renderMilestoneRows();
       setLegend('timer', 1, t('timerPresets'));
       setLegend('timer', 2, t('timerEditor'));
       setLegend('timer', 3, t('timerVisibility'));
@@ -11914,6 +12600,26 @@ public class DonConnectWidgetServer
   </script>
 </body>
 </html>";
+    }
+
+    private string GoalMilestonesHtml()
+    {
+        return @"<!doctype html>
+<html lang=""ru""><head><meta charset=""utf-8""><meta name=""viewport"" content=""width=device-width,initial-scale=1""><title>DonConnect Milestones</title>
+<style id=""localFonts""></style><style>
+*{box-sizing:border-box}html,body{width:100%;height:100%;margin:0;overflow:hidden;background:transparent}body{display:grid;place-items:center;font-family:Segoe UI,Arial,sans-serif;color:var(--text,#fff)}.panel{width:min(var(--w),calc(100vw - 24px));min-height:min(var(--h),calc(100vh - 24px));padding:var(--p);border-radius:var(--r);background:var(--bg);display:grid;align-content:center;gap:24px;overflow:hidden}.panel.disabled{display:none}.title{margin:0;text-align:center;font-size:var(--title);line-height:1.1}.summary{text-align:center;color:var(--muted);font-weight:800;font-size:var(--font)}.bar-wrap{padding:54px 18px}.bar{position:relative;height:22px;border-radius:999px;background:var(--track);box-shadow:inset 0 0 0 1px rgba(255,255,255,.08)}.fill{position:absolute;inset:0 auto 0 0;width:0;border-radius:inherit;background:var(--done);transition:width .35s ease}.marker{position:absolute;top:50%;width:18px;height:18px;border:3px solid var(--track);border-radius:50%;background:var(--pending);transform:translate(-50%,-50%)}.marker.done{background:var(--done)}.marker.current{box-shadow:0 0 0 6px rgba(255,255,255,.13)}.marker-label{position:absolute;top:25px;left:50%;width:150px;transform:translateX(-50%);text-align:center;color:var(--muted);font-size:var(--font);line-height:1.15}.marker:nth-child(even) .marker-label{top:auto;bottom:25px}.marker.edge-start .marker-label{transform:none;text-align:left}.marker.edge-end .marker-label{transform:translateX(-100%);text-align:right}.marker.done .marker-label{color:var(--text)}.marker-label b,.marker-label span{display:block}.marker-label span{margin-top:4px;font-size:.78em}.list{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:9px}.item{display:grid;grid-template-columns:26px minmax(0,1fr);gap:4px 10px;align-items:center;padding:10px 12px;border:1px solid rgba(255,255,255,.1);border-radius:10px;background:rgba(255,255,255,.04);font-size:var(--font)}.item .check{grid-row:1 / span 2;width:22px;height:22px;display:grid;place-items:center;border:2px solid var(--pending);border-radius:50%;color:transparent}.item.done{border-color:var(--done)}.item.done .check{border-color:var(--done);background:var(--done);color:#07150d}.item .amount{grid-column:2;color:var(--muted);font-size:.82em;font-weight:800;white-space:nowrap}.bar-only .list,.list-only .bar-wrap{display:none}.empty{text-align:center;color:var(--muted);font-size:var(--font)}
+.marker.edge-end .marker-label{left:auto;right:50%;transform:none;text-align:right}
+</style></head><body><main class=""panel disabled"" id=""panel""><h1 class=""title"" id=""title""></h1><div class=""summary"" id=""summary""></div><div class=""bar-wrap""><div class=""bar""><div class=""fill"" id=""fill""></div><div id=""markers""></div></div></div><div class=""list"" id=""list""></div><div class=""empty"" id=""empty""></div></main>
+<script>
+let settings={},state={};const preview=new URLSearchParams(location.search).has('preview');
+const num=(v,d=0)=>{const n=Number(String(v??'').replace(',','.'));return Number.isFinite(n)?n:d};
+const bool=(k,d=false)=>settings[k]===true||settings[k]==='true'||(settings[k]==null&&d);
+const colorAlpha=(hex,a)=>{const m=String(hex||'').match(/^#([0-9a-f]{6})$/i);if(!m)return hex||'transparent';const n=parseInt(m[1],16);return `rgba(${n>>16},${(n>>8)&255},${n&255},${Math.max(0,Math.min(1,a))})`};
+const amount=(value,currency)=>new Intl.NumberFormat(undefined,{maximumFractionDigits:2}).format(num(value))+(currency?' '+currency:'');
+function apply(){const root=document.documentElement.style;root.setProperty('--w',num(settings.MilestonesWidth,1000)+'px');root.setProperty('--h',num(settings.MilestonesHeight,420)+'px');root.setProperty('--p',num(settings.MilestonesPadding,28)+'px');root.setProperty('--r',num(settings.MilestonesBorderRadius,18)+'px');root.setProperty('--title',num(settings.MilestonesTitleSize,32)+'px');root.setProperty('--font',num(settings.MilestonesFontSize,18)+'px');root.setProperty('--bg',colorAlpha(settings.MilestonesBackgroundColor||'#10131a',num(settings.MilestonesOpacity,.94)));root.setProperty('--track',settings.MilestonesTrackColor||'#262b35');root.setProperty('--done',settings.MilestonesCompletedColor||'#35d07f');root.setProperty('--pending',settings.MilestonesPendingColor||'#77808f');root.setProperty('--text',settings.MilestonesTextColor||'#f8fbff');root.setProperty('--muted',settings.MilestonesPendingColor||'#aab2bf');document.body.style.fontFamily=settings.MilestonesFontFamily||settings.FontFamily||'Segoe UI,Arial,sans-serif'}
+function render(){apply();const panel=document.getElementById('panel');const enabled=bool('MilestonesEnabled',false);panel.classList.toggle('disabled',!enabled&&!preview);panel.classList.toggle('bar-only',settings.MilestonesLayout==='bar');panel.classList.toggle('list-only',settings.MilestonesLayout==='list');const goal=state.goal||{};const current=num(goal.current,settings.GoalCurrent);const currency=goal.currency||settings.GoalCurrency||'';const items=(Array.isArray(settings.Milestones)?settings.Milestones:[]).map(x=>({amount:num(x.Amount??x.amount),title:String(x.Title??x.title??'').trim()})).filter(x=>x.amount>0&&x.title).sort((a,b)=>a.amount-b.amount).slice(0,10);const total=Math.max(num(goal.target,settings.GoalTarget),...items.map(x=>x.amount),1);document.getElementById('title').textContent=settings.MilestonesTitle||'';document.getElementById('summary').textContent=amount(current,currency)+' / '+amount(total,currency);document.getElementById('fill').style.width=Math.max(0,Math.min(100,current/total*100))+'%';const markers=document.getElementById('markers');markers.replaceChildren();items.forEach((item,index)=>{const marker=document.createElement('div');const done=current>=item.amount;const next=!done&&(index===0||current>=items[index-1].amount);const position=Math.max(0,Math.min(100,item.amount/total*100));marker.className='marker'+(done?' done':'')+(next?' current':'')+(position<=8?' edge-start':'')+(position>=92?' edge-end':'');marker.style.left=position+'%';const label=document.createElement('div');label.className='marker-label';const name=document.createElement('b');name.textContent=item.title;label.appendChild(name);if(bool('MilestonesShowAmounts',true)){const value=document.createElement('span');value.textContent=amount(item.amount,currency);label.appendChild(value)}marker.appendChild(label);markers.appendChild(marker)});const list=document.getElementById('list');list.replaceChildren();items.filter(item=>!bool('MilestonesOnlyCompleted',false)||current>=item.amount).forEach(item=>{const row=document.createElement('div');const done=current>=item.amount;row.className='item'+(done?' done':'');const check=document.createElement('span');check.className='check';check.textContent='✓';const name=document.createElement('strong');name.textContent=item.title;const value=document.createElement('span');value.className='amount';value.textContent=bool('MilestonesShowAmounts',true)?amount(item.amount,currency):'';row.append(check,name,value);list.appendChild(row)});const empty=document.getElementById('empty');empty.textContent=items.length?'':(preview?'Добавьте хотя бы один этап сбора в редакторе.':'')}
+async function load(){try{const response=await fetch('/donconnect/api/goal-state',{cache:'no-store'});state=await response.json();settings=state.settings||settings;render()}catch{}}window.addEventListener('message',event=>{if(event.origin!==location.origin||!event.data||event.data.type!=='overlay-settings')return;settings=event.data.settings||settings;render()});fetch('/donconnect/api/fonts',{cache:'no-store'}).then(r=>r.json()).then(data=>{document.getElementById('localFonts').textContent=data.localCss||''}).catch(()=>{});load();setInterval(load,1000);
+</script></body></html>";
     }
 
     private string GoalTimerHtml(string mode)

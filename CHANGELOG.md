@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.13.0-beta.3.19 - DonConnect Beta 3 Hotfix 19
+
+- Update checks now run once per Streamer.bot launch and no longer post update messages to chat.
+- When GitHub contains a newer version, DonConnect shows a dedicated popup with its version, release type, and short release notes.
+- The popup offers `Download now` and `Cancel`; downloading opens the matching GitHub release page.
+- Version comparison now handles hotfix, beta/RC, and stable release precedence. No popup is shown when the installed version is current.
+- The update popup supports Russian, English, and Ukrainian Windows UI languages.
+
+## 0.13.0-beta.3.18 - local test build
+
+- Fixed DonConnect startup with Streamer.bot: the main C# module is now precompiled on application start, so `Init()` reliably starts the local widget server and enabled providers without opening the editor.
+- Kept `DonConnect - Auto Start` as a fallback and made it call a dedicated idempotent startup method without restarting connections that are already running.
+- Runtime instance locking is now process-local instead of persisted to disk, preventing a stale lock after a crash or reboot from delaying provider startup.
+
+## 0.13.0-beta.3.17 - local test build
+
+- Rebuilt the DonationAlerts card as a large four-step setup flow with a dedicated Redirect URL copy control and clear Client ID/Secret examples.
+- Added per-provider Save and Reset controls; resetting one provider does not change any other connection.
+- Replaced the ambiguous Streamlabs token setup with the official OAuth v2 flow using `donations.read`, user-owned app credentials, refresh tokens, and real API validation.
+- Improved DonationAlerts recovery after VPN/network changes with system proxy support, WebSocket keepalive, and fresh token reads on reconnect.
+- Added a separate `/donconnect/milestones` OBS widget with up to 10 goal stages, segmented progress, a completed checklist, and profile persistence.
+
 ## 0.13.0-beta.3.16 - DonConnect Beta 3 Hotfix 16
 
 - The provider connection page no longer saves an empty/unchecked state after a load error or `Failed to fetch`; Save is disabled until the current settings are loaded.
