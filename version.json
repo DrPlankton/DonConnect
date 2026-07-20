@@ -1,12 +1,12 @@
 ﻿{
-    "version":  "0.13.0-beta.3.19",
-    "name":  "DonConnect Beta 3 Hotfix 19",
+    "version":  "0.13.0-beta.3.21",
+    "name":  "DonConnect Beta 3 Hotfix 21",
     "channel":  "beta",
     "releaseType":  "hotfix",
-    "downloadUrl":  "https://github.com/DrPlankton/DonConnect/releases/download/v0.13.0-beta.3.19/DonConnect.Beta3.sb",
-    "releaseUrl":  "https://github.com/DrPlankton/DonConnect/releases/tag/v0.13.0-beta.3.19",
+    "downloadUrl":  "https://github.com/DrPlankton/DonConnect/releases/download/v0.13.0-beta.3.21/DonConnect.Beta3.sb",
+    "releaseUrl":  "https://github.com/DrPlankton/DonConnect/releases/tag/v0.13.0-beta.3.21",
     "changelogUrl":  "https://github.com/DrPlankton/DonConnect/blob/main/CHANGELOG_RU.md",
-    "messageRu":  "Исправлен автоматический запуск сервера виджетов и подключённых площадок вместе со Streamer.bot. Добавлены понятное подключение DonationAlerts, OAuth v2 для Streamlabs, отдельный виджет этапов цели и новое окно обновлений без сообщений в чат.",
-    "messageEn":  "Fixed automatic startup of the widget server and enabled providers with Streamer.bot. Added clearer DonationAlerts setup, Streamlabs OAuth v2, a separate goal milestones widget, and update popups without chat messages.",
-    "messageUk":  "Виправлено автоматичний запуск сервера віджетів і підключених платформ разом зі Streamer.bot. Додано зрозуміле підключення DonationAlerts, OAuth v2 для Streamlabs, окремий віджет етапів цілі та нове вікно оновлень без повідомлень у чат."
+    "messageRu":  "Исправлено подключение DonationAlerts на системах с ошибкой WebSocket: события теперь надёжно поступают через официальный REST API. Также добавлены тёмная страница площадок и улучшения Streamlabs и ODA.",
+    "messageEn":  "Fixed DonationAlerts connections on systems affected by the Windows WebSocket error by using the official REST API. Also includes the dark provider page and Streamlabs and ODA improvements.",
+    "messageUk":  "Виправлено підключення DonationAlerts у системах з помилкою Windows WebSocket: події тепер надійно надходять через офіційний REST API. Також додано темну сторінку платформ і покращення Streamlabs та ODA."
 }

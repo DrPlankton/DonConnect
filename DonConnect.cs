@@ -17,7 +17,7 @@ public class CPHInline
 {
     private static DonationBridgeRuntime Runtime;
     private static readonly object GlobalDedupeLock = new object();
-    private const string CurrentVersion = "0.13.0-beta.3.19";
+    private const string CurrentVersion = "0.13.0-beta.3.21";
     private const string UpdateFeedUrl = "https://raw.githubusercontent.com/DrPlankton/DonConnect/main/version.json";
 
     public void Init()
@@ -1537,7 +1537,7 @@ public class CPHInline
                 + ", accountId=" + (string.IsNullOrWhiteSpace(Settings.Get("streamelements.accountId", "")) ? "missing" : "saved")
                 + ", jwtToken=" + (string.IsNullOrWhiteSpace(Settings.Get("streamelements.jwtToken", "")) ? "missing" : "saved"));
             Logger.Info("Status: Streamlabs enabled=" + Settings.GetBool("streamlabs.enabled", false)
-                + ", token=" + (string.IsNullOrWhiteSpace(Settings.Get("streamlabs.token", "")) ? "missing" : "saved"));
+                + ", accessToken=" + (string.IsNullOrWhiteSpace(Settings.Get("streamlabs.accessToken", Settings.Get("streamlabs.token", ""))) ? "missing" : "saved"));
             Logger.Info("Status: DonatePay enabled=" + Settings.GetBool("donatepay.enabled", false)
                 + ", apiKey=" + (string.IsNullOrWhiteSpace(Settings.Get("donatepay.apiKey", "")) ? "missing" : "saved"));
             Logger.Info("Status: Donate.Stream enabled=" + Settings.GetBool("donatestream.enabled", false)
@@ -1571,7 +1571,7 @@ public class CPHInline
                 "accountId=" + SavedMissing(Settings.Get("streamelements.accountId", ""))
                 + ", jwtToken=" + SavedMissing(Settings.Get("streamelements.jwtToken", ""))));
             lines.Add(StatusLine("Streamlabs", Settings.GetBool("streamlabs.enabled", false),
-                "token=" + SavedMissing(Settings.Get("streamlabs.token", ""))));
+                "accessToken=" + SavedMissing(Settings.Get("streamlabs.accessToken", Settings.Get("streamlabs.token", "")))));
             lines.Add(StatusLine("DonatePay RU", Settings.GetBool("donatepayru.enabled", false),
                 "apiKey=" + SavedMissing(Settings.Get("donatepayru.apiKey", ""))));
             lines.Add(StatusLine("DonatePay EU", Settings.GetBool("donatepayeu.enabled", false),
@@ -1604,7 +1604,7 @@ public class CPHInline
             int enabledCount = 0;
             AddProviderHealth(lines, ref enabledCount, "DonationAlerts", "donationalerts", "accessToken");
             AddProviderHealth(lines, ref enabledCount, "StreamElements", "streamelements", "accountId", "jwtToken");
-            AddProviderHealth(lines, ref enabledCount, "Streamlabs", "streamlabs", "token");
+            AddProviderHealth(lines, ref enabledCount, "Streamlabs", "streamlabs", "accessToken");
             AddProviderHealth(lines, ref enabledCount, "DonatePay RU", "donatepayru", "apiKey");
             AddProviderHealth(lines, ref enabledCount, "DonatePay EU", "donatepayeu", "apiKey");
             AddProviderHealth(lines, ref enabledCount, "Donate.Stream", "donatestream");
@@ -3422,7 +3422,7 @@ public static class DonConnectNetwork
         Configure();
         int safeTimeout = Math.Max(1000, timeoutMs);
         request.Accept = "application/json";
-        request.UserAgent = "DonConnect/0.13.0-beta.3.19";
+        request.UserAgent = "DonConnect/0.13.0-beta.3.21";
         request.Timeout = safeTimeout;
         request.ReadWriteTimeout = safeTimeout;
         request.KeepAlive = false;
@@ -3616,14 +3616,13 @@ public class DonationAlertsProvider : IDonationProvider
     private const string ProviderKey = "donationalerts";
     private const string ProviderDisplayName = "DonationAlerts";
     private const string ApiHost = "https://www.donationalerts.com";
-    private const string SocketUrl = "wss://centrifugo.donationalerts.com/connection/websocket";
     private const string RedirectUri = "http://127.0.0.1:8597/donconnect/donationalerts/callback/";
     private const string Scope = "oauth-user-show oauth-donation-subscribe oauth-donation-index";
 
     private readonly BridgeSettings Settings;
     private readonly BridgeLogger Logger;
-    private ClientWebSocket Socket;
     private CancellationTokenSource Cancellation;
+    private Task PollingTask;
 
     public string ProviderName { get { return ProviderDisplayName; } }
     public event Action<UnifiedDonationEvent> DonationReceived;
@@ -3661,8 +3660,8 @@ public class DonationAlertsProvider : IDonationProvider
 
         Cancellation = new CancellationTokenSource();
         ProviderDiagnostics.Started(Settings, ProviderKey);
-        Task.Run(() => SocketLoop(accessToken, Cancellation.Token));
-        Logger.Info("DonationAlerts: подключение запущено в фоне.");
+        PollingTask = Task.Run(() => PollLoop(accessToken, Cancellation.Token));
+        Logger.Info("DonationAlerts: REST polling запущен в фоне.");
         return Task.FromResult(0);
     }
 
@@ -3673,14 +3672,17 @@ public class DonationAlertsProvider : IDonationProvider
             if (Cancellation != null)
                 Cancellation.Cancel();
 
-            if (Socket != null)
-            {
-                Socket.Abort();
-                Socket.Dispose();
-                Socket = null;
-            }
+            if (PollingTask != null)
+                PollingTask.Wait(TimeSpan.FromSeconds(20));
         }
         catch { }
+
+        PollingTask = null;
+        if (Cancellation != null)
+        {
+            Cancellation.Dispose();
+            Cancellation = null;
+        }
 
         ProviderDiagnostics.Stopped(Settings, ProviderKey);
         return Task.FromResult(0);
@@ -3694,16 +3696,26 @@ public class DonationAlertsProvider : IDonationProvider
 
         try
         {
-            GetProfile(accessToken);
+            int userId = ValidateProfile(accessToken);
+            Settings.Set(ProviderKey + ".userId", userId.ToString(CultureInfo.InvariantCulture), true);
             Logger.Info("DonationAlerts: токен успешно проверен.");
             return Task.FromResult(true);
         }
         catch (WebException ex)
         {
-            if (TryRefreshToken())
+            if (IsAuthorizationError(ex) && TryRefreshToken())
             {
-                Logger.Info("DonationAlerts: access token обновлен.");
-                return Task.FromResult(true);
+                try
+                {
+                    int userId = ValidateProfile(Settings.Get(ProviderKey + ".accessToken", ""));
+                    Settings.Set(ProviderKey + ".userId", userId.ToString(CultureInfo.InvariantCulture), true);
+                    Logger.Info("DonationAlerts: access token обновлен и проверен.");
+                    return Task.FromResult(true);
+                }
+                catch (Exception retryError)
+                {
+                    Logger.Warn("DonationAlerts: обновленный токен не прошел проверку. " + retryError.Message);
+                }
             }
 
             Logger.Warn("DonationAlerts: токен не прошел проверку. " + ex.Message);
@@ -3741,23 +3753,67 @@ public class DonationAlertsProvider : IDonationProvider
         return ExchangeCodeForToken(code, clientId, clientSecret);
     }
 
-    private async Task SocketLoop(string accessToken, CancellationToken token)
+    private async Task PollLoop(string accessToken, CancellationToken token)
     {
         int retryDelayMs = 3000;
+        string lastDonationId = Settings.Get(ProviderKey + ".lastDonationId", "").Trim();
+        bool baselineOnly = string.IsNullOrWhiteSpace(lastDonationId);
 
         while (!token.IsCancellationRequested)
         {
             try
             {
                 accessToken = Settings.Get(ProviderKey + ".accessToken", accessToken);
-                await ConnectSocketOnce(accessToken, token);
+                bool foundLastDonation;
+                List<UnifiedDonationEvent> donations = FetchDonationHistory(accessToken, lastDonationId, out foundLastDonation);
+                if (token.IsCancellationRequested)
+                    return;
+                if (!foundLastDonation)
+                    throw new InvalidOperationException("DonationAlerts: безопасная граница истории не найдена.");
+                ProviderDiagnostics.PollOk(Settings, ProviderKey, donations.Count);
+                Settings.Set(ProviderKey + ".diagnostics.transport", "rest-polling", true);
+
+                if (baselineOnly)
+                {
+                    lastDonationId = MostRecentDonationId(donations, lastDonationId);
+                    baselineOnly = false;
+                }
+                else
+                {
+                    foreach (UnifiedDonationEvent donation in donations.OrderBy(DonationOrder))
+                    {
+                        if (token.IsCancellationRequested || DonationReceived == null)
+                            return;
+                        if (donation.Amount > 0)
+                        {
+                            DonationReceived(donation);
+                            lastDonationId = donation.DonationId;
+                            Settings.Set(ProviderKey + ".lastDonationId", lastDonationId, true);
+                        }
+                    }
+                    lastDonationId = MostRecentDonationId(donations, lastDonationId);
+                }
+
+                if (!string.IsNullOrWhiteSpace(lastDonationId))
+                    Settings.Set(ProviderKey + ".lastDonationId", lastDonationId, true);
                 retryDelayMs = 3000;
+
+                try
+                {
+                    await Task.Delay(TimeSpan.FromSeconds(PollSeconds()), token);
+                }
+                catch (TaskCanceledException)
+                {
+                    return;
+                }
+                continue;
             }
             catch (WebException ex)
             {
                 Logger.Warn("DonationAlerts: HTTP ошибка. " + ex.Message);
                 ProviderDiagnostics.Disconnected(Settings, ProviderKey, ex.Message);
-                if (TryRefreshToken())
+                retryDelayMs = RetryDelayMilliseconds(ex, retryDelayMs);
+                if (IsAuthorizationError(ex) && TryRefreshToken())
                 {
                     accessToken = Settings.Get(ProviderKey + ".accessToken", accessToken);
                     ProviderDiagnostics.Started(Settings, ProviderKey);
@@ -3771,160 +3827,161 @@ public class DonationAlertsProvider : IDonationProvider
 
             if (!token.IsCancellationRequested)
             {
-                Logger.Info("DonationAlerts: повторное подключение через " + (retryDelayMs / 1000).ToString(CultureInfo.InvariantCulture) + " сек.");
-                await Task.Delay(retryDelayMs, token);
-                retryDelayMs = Math.Min(retryDelayMs * 2, 30000);
+                Logger.Info("DonationAlerts: повторный запрос через " + (retryDelayMs / 1000).ToString(CultureInfo.InvariantCulture) + " сек.");
+                try
+                {
+                    await Task.Delay(retryDelayMs, token);
+                }
+                catch (TaskCanceledException)
+                {
+                    return;
+                }
+                retryDelayMs = Math.Min(retryDelayMs * 2, 300000);
             }
         }
     }
 
-    private async Task ConnectSocketOnce(string accessToken, CancellationToken token)
+    private List<UnifiedDonationEvent> FetchDonationHistory(string accessToken, string stopDonationId, out bool foundStopDonation)
     {
-        var profile = GetProfile(accessToken);
-        Socket = new ClientWebSocket();
-        try { Socket.Options.KeepAliveInterval = TimeSpan.FromSeconds(20); } catch { }
-        try { Socket.Options.Proxy = WebRequest.DefaultWebProxy; } catch { }
-        await Socket.ConnectAsync(new Uri(SocketUrl), token);
+        var result = new List<UnifiedDonationEvent>();
+        foundStopDonation = string.IsNullOrWhiteSpace(stopDonationId);
+        string url = ApiHost + "/api/v1/alerts/donations?page=1";
+        int maxPages = string.IsNullOrWhiteSpace(stopDonationId) ? 1 : 45;
+        long stopOrder;
+        bool hasNumericStop = long.TryParse(stopDonationId, NumberStyles.Integer, CultureInfo.InvariantCulture, out stopOrder);
 
-        string clientId = await AuthorizeSocket(profile.SocketConnectionToken, token);
-        var subscriptions = GetSubscriptionTokens(accessToken, profile.Id, clientId);
-
-        foreach (var sub in subscriptions)
-            await Subscribe(sub.Channel, sub.Token, token);
-
-        Logger.Info("DonationAlerts: WebSocket подключен.");
-        ProviderDiagnostics.Connected(Settings, ProviderKey);
-
-        while (Socket.State == WebSocketState.Open && !token.IsCancellationRequested)
+        for (int page = 0; page < maxPages && !string.IsNullOrWhiteSpace(url); page++)
         {
-            string message = await ReceiveText(Socket, token);
-            if (!string.IsNullOrWhiteSpace(message))
-                HandleSocketMessage(message);
-        }
-    }
+            JObject root = JObject.Parse(HttpJson("GET", url, null, Bearer(accessToken)));
+            JArray items = root["data"] as JArray;
+            if (items == null)
+                throw new InvalidDataException("DonationAlerts API вернул неожиданный список донатов.");
 
-    private async Task<string> AuthorizeSocket(string socketToken, CancellationToken token)
-    {
-        var payload = JsonConvert.SerializeObject(new
-        {
-            id = 1,
-            @params = new { token = socketToken }
-        });
-
-        await SendText(Socket, payload, token);
-        string response = await ReceiveText(Socket, token);
-        JObject json = JObject.Parse(response);
-        string client = (string)json["result"]["client"];
-        if (string.IsNullOrWhiteSpace(client))
-            throw new Exception("DonationAlerts не вернул socket client id.");
-
-        return client;
-    }
-
-    private async Task Subscribe(string channel, string channelToken, CancellationToken token)
-    {
-        var payload = JsonConvert.SerializeObject(new
-        {
-            id = 2,
-            method = 1,
-            @params = new { channel = channel, token = channelToken }
-        });
-
-        await SendText(Socket, payload, token);
-
-        // Centrifugo может прислать служебный ответ и первое push-событие, поэтому читаем мягко.
-        for (int i = 0; i < 2; i++)
-        {
-            string response = await ReceiveText(Socket, token);
-            if (string.IsNullOrWhiteSpace(response))
-                continue;
-
-            Logger.Debug("DonationAlerts subscribe response: " + response);
-            if (response.IndexOf(channel, StringComparison.OrdinalIgnoreCase) >= 0)
-                break;
-        }
-    }
-
-    private void HandleSocketMessage(string rawJson)
-    {
-        Logger.Debug("DonationAlerts socket: " + rawJson);
-
-        try
-        {
-            JObject root = JObject.Parse(rawJson);
-            JToken result = root["result"];
-            if (result == null)
-                return;
-
-            string channel = (string)result["channel"] ?? "";
-            if (channel.IndexOf("$alerts:donation", StringComparison.OrdinalIgnoreCase) < 0)
-                return;
-
-            JToken data = result["data"] != null ? result["data"]["data"] : null;
-            if (data == null)
-                return;
-
-            var donation = new UnifiedDonationEvent
+            foreach (JToken item in items)
             {
-                Source = ProviderDisplayName,
-                ProviderName = ProviderDisplayName,
-                EventType = "donation",
-                DonationId = SafeString(data["id"]),
-                UserName = FirstNonEmpty(SafeString(data["username"]), SafeString(data["name"]), "Anonymous"),
-                Amount = SafeDecimal(data["amount"]),
-                Currency = SafeString(data["currency"]),
-                Message = SafeString(data["message"]),
-                Timestamp = DateTime.UtcNow,
-                IsAnonymous = string.IsNullOrWhiteSpace(SafeString(data["username"])),
-                RawJson = rawJson
-            };
+                string donationId = SafeString(item["id"]).Trim();
+                long donationOrder;
+                bool crossedNumericBoundary = hasNumericStop
+                    && long.TryParse(donationId, NumberStyles.Integer, CultureInfo.InvariantCulture, out donationOrder)
+                    && donationOrder <= stopOrder;
+                if (!string.IsNullOrWhiteSpace(stopDonationId) && (donationId == stopDonationId || crossedNumericBoundary))
+                {
+                    foundStopDonation = true;
+                    return result;
+                }
 
-            if (donation.Amount > 0 && DonationReceived != null)
-                DonationReceived(donation);
+                UnifiedDonationEvent donation = ParseDonation(item);
+                if (donation.Amount > 0)
+                    result.Add(donation);
+            }
+
+            if (string.IsNullOrWhiteSpace(stopDonationId))
+                break;
+            string nextUrl = SafeString(root["links"] == null ? null : root["links"]["next"]).Trim();
+            if (string.IsNullOrWhiteSpace(nextUrl))
+            {
+                foundStopDonation = true;
+                return result;
+            }
+            url = ValidateNextPageUrl(nextUrl);
         }
-        catch (Exception ex)
-        {
-            Logger.Warn("DonationAlerts: не удалось разобрать событие. " + ex.Message);
-        }
+
+        if (!string.IsNullOrWhiteSpace(stopDonationId) && !foundStopDonation)
+            throw new InvalidOperationException("DonationAlerts: накопилось более 1350 необработанных событий. Курсор сохранен; повтор будет выполнен без потери донатов.");
+
+        return result;
     }
 
-    private ProfileData GetProfile(string accessToken)
+    private static string ValidateNextPageUrl(string value)
+    {
+        Uri next;
+        Uri api = new Uri(ApiHost);
+        if (!Uri.TryCreate(value, UriKind.Absolute, out next)
+            || !next.Scheme.Equals(Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase)
+            || !next.Host.Equals(api.Host, StringComparison.OrdinalIgnoreCase))
+            throw new InvalidDataException("DonationAlerts API вернул небезопасную ссылку пагинации.");
+        return next.AbsoluteUri;
+    }
+
+    private UnifiedDonationEvent ParseDonation(JToken data)
+    {
+        string userName = FirstNonEmpty(SafeString(data["username"]), SafeString(data["name"]), "Anonymous");
+        return new UnifiedDonationEvent
+        {
+            Source = ProviderDisplayName,
+            ProviderName = ProviderDisplayName,
+            EventType = "donation",
+            DonationId = SafeString(data["id"]),
+            UserName = userName,
+            Amount = SafeDecimal(data["amount"]),
+            Currency = FirstNonEmpty(SafeString(data["currency"]), "RUB").ToUpperInvariant(),
+            Message = SafeString(data["message"]),
+            Timestamp = ParseDonationTimestamp(SafeString(data["created_at"])),
+            IsAnonymous = string.IsNullOrWhiteSpace(SafeString(data["username"])),
+            RawJson = data.ToString(Formatting.None)
+        };
+    }
+
+    private static DateTime ParseDonationTimestamp(string value)
+    {
+        DateTime parsed;
+        return DateTime.TryParse(value, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out parsed)
+            ? parsed.ToUniversalTime()
+            : DateTime.UtcNow;
+    }
+
+    private static string MostRecentDonationId(List<UnifiedDonationEvent> donations, string fallback)
+    {
+        UnifiedDonationEvent latest = donations == null
+            ? null
+            : donations.OrderByDescending(DonationOrder).FirstOrDefault();
+        return latest == null || string.IsNullOrWhiteSpace(latest.DonationId) ? fallback : latest.DonationId;
+    }
+
+    private static long DonationOrder(UnifiedDonationEvent donation)
+    {
+        long id;
+        return donation != null && long.TryParse(donation.DonationId, NumberStyles.Integer, CultureInfo.InvariantCulture, out id)
+            ? id
+            : (donation == null ? 0 : donation.Timestamp.Ticks);
+    }
+
+    private int PollSeconds()
+    {
+        int seconds;
+        if (!int.TryParse(Settings.Get(ProviderKey + ".pollSeconds", "5"), NumberStyles.Integer, CultureInfo.InvariantCulture, out seconds))
+            seconds = 5;
+        return Math.Max(3, Math.Min(60, seconds));
+    }
+
+    private static bool IsAuthorizationError(WebException ex)
+    {
+        var response = ex == null ? null : ex.Response as HttpWebResponse;
+        return response != null && (response.StatusCode == HttpStatusCode.Unauthorized || response.StatusCode == HttpStatusCode.Forbidden);
+    }
+
+    private static int RetryDelayMilliseconds(WebException ex, int fallback)
+    {
+        var response = ex == null ? null : ex.Response as HttpWebResponse;
+        if (response == null || (int)response.StatusCode != 429)
+            return fallback;
+
+        int seconds;
+        string retryAfter = response.Headers["Retry-After"];
+        if (int.TryParse(retryAfter, NumberStyles.Integer, CultureInfo.InvariantCulture, out seconds))
+            return Math.Max(1000, Math.Min(seconds * 1000, 300000));
+        return 60000;
+    }
+
+    private int ValidateProfile(string accessToken)
     {
         string response = HttpJson("GET", ApiHost + "/api/v1/user/oauth", null, Bearer(accessToken));
         JObject json = JObject.Parse(response);
         JToken data = json["data"];
-        return new ProfileData
-        {
-            Id = SafeInt(data["id"]),
-            SocketConnectionToken = SafeString(data["socket_connection_token"])
-        };
-    }
-
-    private List<SubscriptionData> GetSubscriptionTokens(string accessToken, int userId, string socketClientId)
-    {
-        string payload = JsonConvert.SerializeObject(new
-        {
-            client = socketClientId,
-            channels = new[]
-            {
-                "$alerts:donation_" + userId.ToString(CultureInfo.InvariantCulture)
-            }
-        });
-
-        string response = HttpJson("POST", ApiHost + "/api/v1/centrifuge/subscribe", payload, Bearer(accessToken));
-        JObject json = JObject.Parse(response);
-        var result = new List<SubscriptionData>();
-
-        foreach (JToken item in json["channels"])
-        {
-            result.Add(new SubscriptionData
-            {
-                Channel = SafeString(item["channel"]),
-                Token = SafeString(item["token"])
-            });
-        }
-
-        return result;
+        int userId = data == null ? 0 : SafeInt(data["id"]);
+        if (userId <= 0)
+            throw new InvalidDataException("DonationAlerts API не вернул профиль пользователя.");
+        return userId;
     }
 
     private bool ExchangeCodeForToken(string code, string clientId, string clientSecret)
@@ -3942,7 +3999,13 @@ public class DonationAlertsProvider : IDonationProvider
         {
             string response = HttpJson("POST", ApiHost + "/oauth/token", payload, null);
             JObject json = JObject.Parse(response);
+            string previousUserId = Settings.Get(ProviderKey + ".userId", "").Trim();
             SaveTokens(json);
+            int userId = ValidateProfile(Settings.Get(ProviderKey + ".accessToken", ""));
+            string currentUserId = userId.ToString(CultureInfo.InvariantCulture);
+            if (!string.IsNullOrWhiteSpace(previousUserId) && previousUserId != currentUserId)
+                Settings.Set(ProviderKey + ".lastDonationId", "", true);
+            Settings.Set(ProviderKey + ".userId", currentUserId, true);
             Settings.Set(ProviderKey + ".enabled", "true", true);
             Logger.Info("DonationAlerts: токены получены и сохранены.");
             return true;
@@ -4046,32 +4109,6 @@ public class DonationAlertsProvider : IDonationProvider
         }
     }
 
-    private static async Task SendText(ClientWebSocket socket, string text, CancellationToken token)
-    {
-        byte[] bytes = Encoding.UTF8.GetBytes(text);
-        await socket.SendAsync(new ArraySegment<byte>(bytes), WebSocketMessageType.Text, true, token);
-    }
-
-    private static async Task<string> ReceiveText(ClientWebSocket socket, CancellationToken token)
-    {
-        var buffer = new byte[8192];
-        using (var stream = new MemoryStream())
-        {
-            WebSocketReceiveResult result;
-            do
-            {
-                result = await socket.ReceiveAsync(new ArraySegment<byte>(buffer), token);
-                if (result.MessageType == WebSocketMessageType.Close)
-                    return "";
-
-                stream.Write(buffer, 0, result.Count);
-            }
-            while (!result.EndOfMessage);
-
-            return Encoding.UTF8.GetString(stream.ToArray());
-        }
-    }
-
     private static Dictionary<string, string> Bearer(string token)
     {
         return new Dictionary<string, string>
@@ -4132,18 +4169,6 @@ public class DonationAlertsProvider : IDonationProvider
             if (!string.IsNullOrWhiteSpace(value))
                 return value;
         return "";
-    }
-
-    private class ProfileData
-    {
-        public int Id { get; set; }
-        public string SocketConnectionToken { get; set; }
-    }
-
-    private class SubscriptionData
-    {
-        public string Channel { get; set; }
-        public string Token { get; set; }
     }
 
     private class OAuthCredentials
@@ -4548,17 +4573,12 @@ public class StreamlabsProvider : IDonationProvider
         if (!Settings.GetBool("streamlabs.enabled", false))
             return Task.FromResult(0);
 
-        string token = AccessToken();
+        string token = EnsureAccessToken();
         if (string.IsNullOrWhiteSpace(token))
         {
-            if (TryRefreshToken())
-                token = AccessToken();
-            if (string.IsNullOrWhiteSpace(token))
-            {
-                Logger.Warn("Streamlabs включен, но OAuth access token отсутствует. Подключите Streamlabs на странице площадок.");
-                ProviderDiagnostics.Missing(Settings, ProviderKey, "missing OAuth access token");
-                return Task.FromResult(0);
-            }
+            Logger.Warn("Streamlabs включен, но OAuth access token отсутствует. Подключите Streamlabs на странице площадок.");
+            ProviderDiagnostics.Missing(Settings, ProviderKey, "missing OAuth access token");
+            return Task.FromResult(0);
         }
 
         Cancellation = new CancellationTokenSource();
@@ -4578,26 +4598,34 @@ public class StreamlabsProvider : IDonationProvider
 
     public Task<bool> ValidateCredentialsAsync()
     {
-        string token = AccessToken();
-        if (string.IsNullOrWhiteSpace(token) && TryRefreshToken())
-            token = AccessToken();
+        string token = EnsureAccessToken();
         if (string.IsNullOrWhiteSpace(token))
             return Task.FromResult(false);
 
         try
         {
-            HttpGet(ApiHost + "/donations?limit=1", Bearer(token));
+            Fetch(token, "");
             Logger.Info("Streamlabs: OAuth token успешно проверен через API v2.");
             return Task.FromResult(true);
         }
-        catch (WebException ex)
+        catch (Exception ex)
         {
-            if (IsAuthorizationError(ex) && TryRefreshToken())
+            var web = ex as WebException;
+            if (web != null && IsAuthorizationError(web) && TryRefreshToken())
             {
-                Logger.Info("Streamlabs: access token обновлен.");
-                return Task.FromResult(true);
+                token = AccessToken();
+                try
+                {
+                    Fetch(token, "");
+                    Logger.Info("Streamlabs: access token обновлен и проверен.");
+                    return Task.FromResult(true);
+                }
+                catch (Exception retryError)
+                {
+                    Logger.Warn("Streamlabs: обновленный токен не прошел проверку. " + retryError.Message);
+                }
             }
-            Logger.Warn("Streamlabs: токен не прошел проверку. " + WebError(ex));
+            Logger.Warn("Streamlabs: токен не прошел проверку. " + (web == null ? ex.Message : WebError(web)));
             return Task.FromResult(false);
         }
     }
@@ -4612,6 +4640,9 @@ public class StreamlabsProvider : IDonationProvider
         {
             try
             {
+                if (TokenExpiresSoon() && TryRefreshToken())
+                    token = AccessToken();
+
                 var donations = Fetch(token, lastId);
                 ProviderDiagnostics.PollOk(Settings, ProviderKey, donations.Count);
                 string newestId = lastId;
@@ -4645,7 +4676,14 @@ public class StreamlabsProvider : IDonationProvider
                     token = AccessToken();
             }
 
-            await Task.Delay(TimeSpan.FromSeconds(15), cancel);
+            try
+            {
+                await Task.Delay(TimeSpan.FromSeconds(15), cancel);
+            }
+            catch (TaskCanceledException)
+            {
+                return;
+            }
         }
     }
 
@@ -4688,6 +4726,22 @@ public class StreamlabsProvider : IDonationProvider
         if (!string.IsNullOrWhiteSpace(legacy))
             Settings.Set(ProviderKey + ".accessToken", legacy, true);
         return legacy;
+    }
+
+    private string EnsureAccessToken()
+    {
+        string token = AccessToken();
+        if ((string.IsNullOrWhiteSpace(token) || TokenExpiresSoon()) && TryRefreshToken())
+            token = AccessToken();
+        return token;
+    }
+
+    private bool TokenExpiresSoon()
+    {
+        string value = Settings.Get(ProviderKey + ".expiresAtUtc", "");
+        DateTime expiresAt;
+        return DateTime.TryParse(value, null, DateTimeStyles.RoundtripKind, out expiresAt)
+            && expiresAt.ToUniversalTime() <= DateTime.UtcNow.AddMinutes(2);
     }
 
     private bool ExchangeCodeForToken(string code, string clientId, string clientSecret)
@@ -4755,6 +4809,9 @@ public class StreamlabsProvider : IDonationProvider
         Settings.Set(ProviderKey + ".token", accessToken, true);
         if (!string.IsNullOrWhiteSpace(refreshToken))
             Settings.Set(ProviderKey + ".refreshToken", refreshToken, true);
+        int expiresIn;
+        if (int.TryParse(S(json["expires_in"]), NumberStyles.Integer, CultureInfo.InvariantCulture, out expiresIn) && expiresIn > 0)
+            Settings.Set(ProviderKey + ".expiresAtUtc", DateTime.UtcNow.AddSeconds(expiresIn).ToString("o", CultureInfo.InvariantCulture), true);
     }
 
     private string WaitForOAuthCode(string expectedState)
@@ -4794,7 +4851,7 @@ public class StreamlabsProvider : IDonationProvider
         }
     }
 
-    private static string HttpForm(string url, Dictionary<string, string> values)
+    internal static string HttpForm(string url, Dictionary<string, string> values)
     {
         string body = string.Join("&", values.Select(pair => Uri.EscapeDataString(pair.Key) + "=" + Uri.EscapeDataString(pair.Value ?? "")).ToArray());
         byte[] bytes = Encoding.UTF8.GetBytes(body);
@@ -4813,13 +4870,18 @@ public class StreamlabsProvider : IDonationProvider
             return reader.ReadToEnd();
     }
 
-    private static bool IsAuthorizationError(WebException ex)
+    internal static bool IsAuthorizationError(WebException ex)
     {
         var response = ex == null ? null : ex.Response as HttpWebResponse;
-        return response != null && (response.StatusCode == HttpStatusCode.Unauthorized || response.StatusCode == HttpStatusCode.Forbidden);
+        if (response == null)
+            return false;
+        int status = (int)response.StatusCode;
+        return response.StatusCode == HttpStatusCode.Unauthorized
+            || response.StatusCode == HttpStatusCode.Forbidden
+            || (status >= 300 && status < 400);
     }
 
-    private static string WebError(WebException ex)
+    internal static string WebError(WebException ex)
     {
         var response = ex == null ? null : ex.Response as HttpWebResponse;
         return response == null ? (ex == null ? "network error" : ex.Message) : ((int)response.StatusCode).ToString(CultureInfo.InvariantCulture) + " " + response.StatusDescription;
@@ -4831,11 +4893,11 @@ public class StreamlabsProvider : IDonationProvider
         if (!string.IsNullOrWhiteSpace(afterId))
             url += "&after=" + Uri.EscapeDataString(afterId);
 
-        string raw = HttpGet(url, Bearer(token));
+        string raw = HttpGetApi(url, Bearer(token));
         JToken items = Items(JToken.Parse(raw));
+        if (items == null || items.Type != JTokenType.Array)
+            throw new InvalidDataException("Streamlabs API returned an unexpected donations response.");
         var result = new List<UnifiedDonationEvent>();
-        if (items == null)
-            return result;
 
         var reversed = new List<JToken>();
         foreach (JToken item in items)
@@ -4876,18 +4938,33 @@ public class StreamlabsProvider : IDonationProvider
 
     internal static string HttpGet(string url, Dictionary<string, string> headers)
     {
+        return HttpGetCore(url, headers, true);
+    }
+
+    internal static string HttpGetApi(string url, Dictionary<string, string> headers)
+    {
+        return HttpGetCore(url, headers, false);
+    }
+
+    private static string HttpGetCore(string url, Dictionary<string, string> headers, bool allowAutoRedirect)
+    {
         DonConnectNetwork.Configure();
         var request = (HttpWebRequest)WebRequest.Create(url);
         request.Method = "GET";
         DonConnectNetwork.ApplyJsonDefaults(request, 15000);
+        request.AllowAutoRedirect = allowAutoRedirect;
         if (headers != null)
             foreach (var header in headers)
                 request.Headers[header.Key] = header.Value;
 
         using (var response = (HttpWebResponse)request.GetResponse())
+        {
+            if ((int)response.StatusCode >= 300 && (int)response.StatusCode < 400)
+                throw new WebException("HTTP redirect " + (int)response.StatusCode, null, WebExceptionStatus.ProtocolError, response);
         using (var stream = response.GetResponseStream())
         using (var reader = new StreamReader(stream, Encoding.UTF8))
             return reader.ReadToEnd();
+        }
     }
 
     internal static JToken Items(JToken root)
@@ -5881,6 +5958,11 @@ public class OdaProvider : IDonationProvider
 {
     private const string ProviderKey = "oda";
     private const string DefaultApiBase = "https://api.oda.digital";
+    private const string TokenEndpoint = "https://auth.oda.digital/realms/ODA/protocol/openid-connect/token";
+    private const string AuthClientId = "oda-console";
+    // ODA publishes these browser-client credentials in its official widget application.
+    private const string AuthClientSecret = "TYaqCopUUsx2Jmakif55qBquZSUXOGhL";
+    private const string AuthScope = "offline_access openid audience profile stomp";
     private readonly BridgeSettings Settings;
     private readonly BridgeLogger Logger;
     private CancellationTokenSource Cancellation;
@@ -5899,17 +5981,17 @@ public class OdaProvider : IDonationProvider
         if (!Settings.GetBool(ProviderKey + ".enabled", false))
             return Task.FromResult(0);
 
-        string accessToken = Settings.Get(ProviderKey + ".accessToken", "");
+        string accessToken = EnsureAccessToken();
         if (string.IsNullOrWhiteSpace(accessToken))
         {
-            Logger.Warn("ODA включен, но access token отсутствует.");
-            ProviderDiagnostics.Missing(Settings, ProviderKey, "missing access token");
+            Logger.Warn("ODA включен, но действующий токен отсутствует. Войдите в ODA на странице площадок.");
+            ProviderDiagnostics.Missing(Settings, ProviderKey, "missing or expired token");
             return Task.FromResult(0);
         }
 
         Cancellation = new CancellationTokenSource();
         ProviderDiagnostics.Started(Settings, ProviderKey);
-        Task.Run(() => PollLoop(accessToken, Cancellation.Token));
+        Task.Run(() => PollLoop(Cancellation.Token));
         Logger.Info("ODA polling запущен.");
         return Task.FromResult(0);
     }
@@ -5929,10 +6011,73 @@ public class OdaProvider : IDonationProvider
 
     public Task<bool> ValidateCredentialsAsync()
     {
-        return Task.FromResult(!string.IsNullOrWhiteSpace(Settings.Get(ProviderKey + ".accessToken", "")));
+        string accessToken = EnsureAccessToken();
+        if (string.IsNullOrWhiteSpace(accessToken))
+            return Task.FromResult(false);
+
+        try
+        {
+            Fetch(accessToken, "");
+            ProviderDiagnostics.PollOk(Settings, ProviderKey, 0);
+            Logger.Info("ODA: токен успешно проверен через History API.");
+            return Task.FromResult(true);
+        }
+        catch (WebException ex)
+        {
+            if (StreamlabsProvider.IsAuthorizationError(ex) && TryRefreshToken())
+            {
+                try
+                {
+                    Fetch(AccessToken(), "");
+                    ProviderDiagnostics.PollOk(Settings, ProviderKey, 0);
+                    Logger.Info("ODA: токен обновлен и проверен через History API.");
+                    return Task.FromResult(true);
+                }
+                catch (Exception retryError)
+                {
+                    Logger.Warn("ODA: обновленный токен не прошел проверку. " + retryError.Message);
+                }
+            }
+            Logger.Warn("ODA: токен не прошел проверку. " + StreamlabsProvider.WebError(ex));
+            return Task.FromResult(false);
+        }
+        catch (Exception ex)
+        {
+            Logger.Warn("ODA: не удалось проверить подключение. " + ex.Message);
+            return Task.FromResult(false);
+        }
     }
 
-    private async Task PollLoop(string accessToken, CancellationToken cancel)
+    public bool Login(string login, string password)
+    {
+        login = (login ?? "").Trim();
+        if (string.IsNullOrWhiteSpace(login) || string.IsNullOrWhiteSpace(password))
+            throw new InvalidOperationException("Введите логин и пароль ODA.");
+
+        var values = AuthValues();
+        values["grant_type"] = "password";
+        values["username"] = login;
+        values["password"] = password;
+
+        try
+        {
+            SaveTokens(JObject.Parse(StreamlabsProvider.HttpForm(TokenEndpoint, values)));
+            Fetch(AccessToken(), "");
+            Settings.Set(ProviderKey + ".enabled", "true", true);
+            Settings.Set(ProviderKey + ".enabledAt", DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture), true);
+            Settings.Set(ProviderKey + ".lastTimestamp", "", true);
+            Settings.Set(ProviderKey + ".seenDonationIds", "", true);
+            Logger.Info("ODA: вход выполнен, токены сохранены локально. Пароль не сохранялся.");
+            return true;
+        }
+        catch (Exception ex)
+        {
+            Logger.Warn("ODA: вход не выполнен. " + ex.Message);
+            return false;
+        }
+    }
+
+    private async Task PollLoop(CancellationToken cancel)
     {
         bool baselineOnly = string.IsNullOrWhiteSpace(Settings.Get(ProviderKey + ".lastTimestamp", ""));
         DateTime enabledAt = StreamlabsProvider.Date(Settings.Get(ProviderKey + ".enabledAt", DateTime.UtcNow.ToString("o"))).AddSeconds(-10);
@@ -5943,7 +6088,21 @@ public class OdaProvider : IDonationProvider
             {
                 string lastTimestamp = Settings.Get(ProviderKey + ".lastTimestamp", "");
                 List<string> seenIds = ReadSeenIds();
-                List<UnifiedDonationEvent> donations = Fetch(accessToken, lastTimestamp);
+                string accessToken = EnsureAccessToken();
+                if (string.IsNullOrWhiteSpace(accessToken))
+                    throw new InvalidOperationException("ODA token expired and could not be refreshed");
+
+                List<UnifiedDonationEvent> donations;
+                try
+                {
+                    donations = Fetch(accessToken, lastTimestamp);
+                }
+                catch (WebException ex)
+                {
+                    if (!StreamlabsProvider.IsAuthorizationError(ex) || !TryRefreshToken())
+                        throw;
+                    donations = Fetch(AccessToken(), lastTimestamp);
+                }
                 ProviderDiagnostics.PollOk(Settings, ProviderKey, donations.Count);
 
                 string newestTimestamp = lastTimestamp;
@@ -5986,7 +6145,14 @@ public class OdaProvider : IDonationProvider
                 Logger.Warn("ODA: ошибка polling. " + ex.Message);
             }
 
-            await Task.Delay(TimeSpan.FromSeconds(PollSeconds()), cancel);
+            try
+            {
+                await Task.Delay(TimeSpan.FromSeconds(PollSeconds()), cancel);
+            }
+            catch (TaskCanceledException)
+            {
+                return;
+            }
         }
     }
 
@@ -5994,20 +6160,25 @@ public class OdaProvider : IDonationProvider
     {
         string url = HistoryEndpoint();
         url += url.IndexOf("?", StringComparison.Ordinal) >= 0 ? "&" : "?";
-        url += "page=0&size=50&sort=timestamp,asc";
+        url += "page=0&size=100&sort=timestamp," + (string.IsNullOrWhiteSpace(after) ? "desc" : "asc") + "&events=payment";
         if (!string.IsNullOrWhiteSpace(after))
             url += "&after=" + Uri.EscapeDataString(after);
 
-        string raw = StreamlabsProvider.HttpGet(url, new Dictionary<string, string> { { "Authorization", "Bearer " + accessToken } });
+        string raw = StreamlabsProvider.HttpGetApi(url, new Dictionary<string, string> { { "Authorization", "Bearer " + accessToken } });
         JToken root = JToken.Parse(raw);
         JToken items = root["content"] ?? StreamlabsProvider.Items(root);
+        if (items == null || items.Type != JTokenType.Array)
+            throw new InvalidDataException("ODA History API returned an unexpected response.");
         var result = new List<UnifiedDonationEvent>();
-        if (items == null)
-            return result;
 
         foreach (JToken item in items)
         {
-            string type = S(item["type"]);
+            string type = StreamlabsProvider.First(S(item["type"]), S(item["event"]));
+            if (!string.IsNullOrWhiteSpace(type)
+                && !type.Equals("payment", StringComparison.OrdinalIgnoreCase)
+                && !type.Equals("donation", StringComparison.OrdinalIgnoreCase)
+                && !type.Equals("tip", StringComparison.OrdinalIgnoreCase))
+                continue;
             JToken amountToken = item["amount"];
             decimal amount = ParseAmount(amountToken);
             if (amount <= 0)
@@ -6015,7 +6186,7 @@ public class OdaProvider : IDonationProvider
 
             string system = S(item["system"]);
             string id = StreamlabsProvider.First(S(item["id"]), S(item["originId"]));
-            string user = StreamlabsProvider.First(S(item["nickname"]), "Anonymous");
+            string user = StreamlabsProvider.First(S(item["nickname"]), S(item["name"]), "Anonymous");
             var donation = new UnifiedDonationEvent
             {
                 Source = string.IsNullOrWhiteSpace(system) ? "ODA" : "ODA:" + system,
@@ -6025,9 +6196,9 @@ public class OdaProvider : IDonationProvider
                 UserName = user,
                 Amount = amount,
                 Currency = Currency(amountToken),
-                Message = S(item["message"]),
+                Message = StreamlabsProvider.First(S(item["message"]), S(item["comment"])),
                 Timestamp = StreamlabsProvider.Date(S(item["timestamp"])),
-                IsAnonymous = string.IsNullOrWhiteSpace(S(item["nickname"])) || user == "Anonymous",
+                IsAnonymous = string.IsNullOrWhiteSpace(StreamlabsProvider.First(S(item["nickname"]), S(item["name"]))) || user == "Anonymous",
                 RawJson = item.ToString(Formatting.None)
             };
 
@@ -6043,6 +6214,72 @@ public class OdaProvider : IDonationProvider
         if (!string.IsNullOrWhiteSpace(endpoint))
             return endpoint;
         return Settings.Get(ProviderKey + ".apiBase", DefaultApiBase).Trim().TrimEnd('/') + "/history";
+    }
+
+    private string AccessToken()
+    {
+        return Settings.Get(ProviderKey + ".accessToken", "").Trim();
+    }
+
+    private string EnsureAccessToken()
+    {
+        string token = AccessToken();
+        if ((string.IsNullOrWhiteSpace(token) || TokenExpiresSoon()) && TryRefreshToken())
+            token = AccessToken();
+        return token;
+    }
+
+    private bool TokenExpiresSoon()
+    {
+        DateTime expiresAt;
+        return DateTime.TryParse(Settings.Get(ProviderKey + ".expiresAtUtc", ""), null, DateTimeStyles.RoundtripKind, out expiresAt)
+            && expiresAt.ToUniversalTime() <= DateTime.UtcNow.AddMinutes(2);
+    }
+
+    private bool TryRefreshToken()
+    {
+        string refreshToken = Settings.Get(ProviderKey + ".refreshToken", "").Trim();
+        if (string.IsNullOrWhiteSpace(refreshToken))
+            return false;
+
+        var values = AuthValues();
+        values["grant_type"] = "refresh_token";
+        values["refresh_token"] = refreshToken;
+        try
+        {
+            SaveTokens(JObject.Parse(StreamlabsProvider.HttpForm(TokenEndpoint, values)));
+            return true;
+        }
+        catch (Exception ex)
+        {
+            Logger.Warn("ODA: refresh token не сработал. " + ex.Message);
+            return false;
+        }
+    }
+
+    private Dictionary<string, string> AuthValues()
+    {
+        return new Dictionary<string, string>
+        {
+            { "client_id", AuthClientId },
+            { "client_secret", AuthClientSecret },
+            { "scope", AuthScope }
+        };
+    }
+
+    private void SaveTokens(JObject json)
+    {
+        string accessToken = StreamlabsProvider.First(S(json["id_token"]), S(json["access_token"])).Trim();
+        string refreshToken = S(json["refresh_token"]).Trim();
+        if (string.IsNullOrWhiteSpace(accessToken))
+            throw new InvalidOperationException("ODA не вернул токен доступа.");
+
+        Settings.Set(ProviderKey + ".accessToken", accessToken, true);
+        if (!string.IsNullOrWhiteSpace(refreshToken))
+            Settings.Set(ProviderKey + ".refreshToken", refreshToken, true);
+        int expiresIn;
+        if (int.TryParse(S(json["expires_in"]), NumberStyles.Integer, CultureInfo.InvariantCulture, out expiresIn) && expiresIn > 0)
+            Settings.Set(ProviderKey + ".expiresAtUtc", DateTime.UtcNow.AddSeconds(expiresIn).ToString("o", CultureInfo.InvariantCulture), true);
     }
 
     private int PollSeconds()
@@ -6094,15 +6331,13 @@ public class OdaProvider : IDonationProvider
 
         decimal major = StreamlabsProvider.Dec(S(amount["major"]));
         decimal minor = StreamlabsProvider.Dec(S(amount["minor"]));
-        if (minor > 0)
-            return major + (minor / 100m);
-        return major;
+        return major + (minor / 100m);
     }
 
     private string Currency(JToken amount)
     {
         if (amount != null && amount.Type == JTokenType.Object)
-            return StreamlabsProvider.First(S(amount["currency"]), "RUB");
+            return StreamlabsProvider.First(S(amount["currency"]), "RUB").ToUpperInvariant();
         return "RUB";
     }
 
@@ -6613,7 +6848,7 @@ public class DonConnectWidgetServer
 {
     private const string Host = "127.0.0.1";
     private const int DefaultPort = 3987;
-    private const string EditorVersion = "0.13.0-beta.3.19";
+    private const string EditorVersion = "0.13.0-beta.3.21";
     private const int MaxHttpBodyBytes = 48 * 1024 * 1024;
     private const int MaxAlertMediaBytes = 32 * 1024 * 1024;
     private readonly BridgeSettings BridgeSettings;
@@ -7466,6 +7701,9 @@ public class DonConnectWidgetServer
             case "/donconnect/api/provider-authorize-streamlabs":
                 AuthorizeStreamlabsEndpoint(stream);
                 return true;
+            case "/donconnect/api/provider-authorize-oda":
+                AuthorizeOdaEndpoint(stream, body);
+                return true;
             case "/donconnect/api/overlay-settings":
                 SaveOverlaySettingsEndpoint(stream, body);
                 return true;
@@ -8212,7 +8450,7 @@ public class DonConnectWidgetServer
         result["donatestream"] = ProviderClientState("donatestream", "token", "endpoint");
         result["destream"] = ProviderClientState("destream", "clientId", "accessToken");
         result["donatex"] = ProviderClientState("donatex", "accessToken");
-        result["oda"] = ProviderClientState("oda", "accessToken");
+        result["oda"] = ProviderClientState("oda", "accessToken", "refreshToken");
         result["generic"] = ProviderClientState("generic", "endpoint", "token");
         result["secretsMasked"] = true;
         return result;
@@ -8235,6 +8473,7 @@ public class DonConnectWidgetServer
         {
             JObject root = string.IsNullOrWhiteSpace(body) ? new JObject() : JObject.Parse(body);
             JObject providers = root["providers"] as JObject ?? root;
+            ValidateProviderInput(providers);
             SaveProviderInput(providers, "donationalerts", "accessToken", "clientId", "clientSecret");
             SaveProviderInput(providers, "streamelements", "accountId", "jwtToken");
             SaveProviderInput(providers, "streamlabs", "accessToken", "clientId", "clientSecret");
@@ -8243,7 +8482,7 @@ public class DonConnectWidgetServer
             SaveProviderInput(providers, "donatestream", "token", "endpoint");
             SaveProviderInput(providers, "destream", "clientId", "accessToken");
             SaveProviderInput(providers, "donatex", "accessToken");
-            SaveProviderInput(providers, "oda", "accessToken");
+            SaveProviderInput(providers, "oda", "accessToken", "refreshToken");
             SaveProviderInput(providers, "generic", "endpoint", "token");
 
             BridgeSettings.Set("donatepayru.apiHost", "https://donatepay.ru", true);
@@ -8251,16 +8490,6 @@ public class DonConnectWidgetServer
             BridgeSettings.Set("donatex.apiBase", BridgeSettings.Get("donatex.apiBase", "https://donatex.gg/api"), true);
             BridgeSettings.Set("oda.apiBase", BridgeSettings.Get("oda.apiBase", "https://api.oda.digital"), true);
             BridgeSettings.Set("donationalerts.authMode", "own", true);
-            if (BridgeSettings.GetBool("donationalerts.enabled", false)
-                && (string.IsNullOrWhiteSpace(BridgeSettings.Get("donationalerts.clientId", ""))
-                    || string.IsNullOrWhiteSpace(BridgeSettings.Get("donationalerts.clientSecret", ""))))
-                throw new InvalidOperationException("DonationAlerts: сначала создайте приложение и вставьте Client ID + Client Secret.");
-            if (BridgeSettings.GetBool("streamlabs.enabled", false)
-                && string.IsNullOrWhiteSpace(BridgeSettings.Get("streamlabs.accessToken", ""))
-                && string.IsNullOrWhiteSpace(BridgeSettings.Get("streamlabs.token", ""))
-                && (string.IsNullOrWhiteSpace(BridgeSettings.Get("streamlabs.clientId", ""))
-                    || string.IsNullOrWhiteSpace(BridgeSettings.Get("streamlabs.clientSecret", ""))))
-                throw new InvalidOperationException("Streamlabs: вставьте готовый access token или создайте приложение и укажите Client ID + Client Secret.");
 
             WriteJson(stream, ProviderSettingsForClient());
             RestartProvidersInBackground();
@@ -8280,6 +8509,9 @@ public class DonConnectWidgetServer
         if (input["enabled"] != null)
             BridgeSettings.Set(providerKey + ".enabled", JsonBool(input, "enabled", false) ? "true" : "false", true);
 
+        if (providerKey == "streamlabs" || providerKey == "oda")
+            PrepareManualOAuthTokens(input, providerKey);
+
         foreach (string field in fields)
         {
             JToken token = input[field];
@@ -8288,6 +8520,62 @@ public class DonConnectWidgetServer
             string value = token.ToString().Trim();
             if (!string.IsNullOrWhiteSpace(value))
                 BridgeSettings.Set(providerKey + "." + field, value, true);
+        }
+    }
+
+    private void ValidateProviderInput(JObject providers)
+    {
+        if (ProposedProviderEnabled(providers, "donationalerts")
+            && (string.IsNullOrWhiteSpace(ProposedProviderValue(providers, "donationalerts", "clientId"))
+                || string.IsNullOrWhiteSpace(ProposedProviderValue(providers, "donationalerts", "clientSecret"))))
+            throw new InvalidOperationException("DonationAlerts: сначала создайте приложение и вставьте Client ID + Client Secret.");
+
+        if (ProposedProviderEnabled(providers, "streamlabs")
+            && string.IsNullOrWhiteSpace(ProposedProviderValue(providers, "streamlabs", "accessToken"))
+            && string.IsNullOrWhiteSpace(BridgeSettings.Get("streamlabs.token", ""))
+            && (string.IsNullOrWhiteSpace(ProposedProviderValue(providers, "streamlabs", "clientId"))
+                || string.IsNullOrWhiteSpace(ProposedProviderValue(providers, "streamlabs", "clientSecret"))))
+            throw new InvalidOperationException("Streamlabs: вставьте готовый access token или создайте приложение и укажите Client ID + Client Secret.");
+
+        if (ProposedProviderEnabled(providers, "oda")
+            && string.IsNullOrWhiteSpace(ProposedProviderValue(providers, "oda", "accessToken"))
+            && string.IsNullOrWhiteSpace(ProposedProviderValue(providers, "oda", "refreshToken")))
+            throw new InvalidOperationException("ODA: войдите в аккаунт ODA или вставьте готовые токены.");
+    }
+
+    private bool ProposedProviderEnabled(JObject providers, string providerKey)
+    {
+        JObject input = providers == null ? null : providers[providerKey] as JObject;
+        return input != null && input["enabled"] != null
+            ? JsonBool(input, "enabled", false)
+            : BridgeSettings.GetBool(providerKey + ".enabled", false);
+    }
+
+    private string ProposedProviderValue(JObject providers, string providerKey, string field)
+    {
+        JObject input = providers == null ? null : providers[providerKey] as JObject;
+        string value = input == null || input[field] == null ? "" : input[field].ToString().Trim();
+        return string.IsNullOrWhiteSpace(value) ? BridgeSettings.Get(providerKey + "." + field, "").Trim() : value;
+    }
+
+    private void PrepareManualOAuthTokens(JObject input, string providerKey)
+    {
+        string accessToken = input["accessToken"] == null ? "" : input["accessToken"].ToString().Trim();
+        string refreshToken = input["refreshToken"] == null ? "" : input["refreshToken"].ToString().Trim();
+        if (!string.IsNullOrWhiteSpace(accessToken))
+        {
+            BridgeSettings.Set(providerKey + ".expiresAtUtc", "", true);
+            if (string.IsNullOrWhiteSpace(refreshToken))
+                BridgeSettings.Set(providerKey + ".refreshToken", "", true);
+            if (providerKey == "streamlabs")
+                BridgeSettings.Set(providerKey + ".token", accessToken, true);
+        }
+        else if (!string.IsNullOrWhiteSpace(refreshToken))
+        {
+            BridgeSettings.Set(providerKey + ".accessToken", "", true);
+            BridgeSettings.Set(providerKey + ".expiresAtUtc", "", true);
+            if (providerKey == "streamlabs")
+                BridgeSettings.Set(providerKey + ".token", "", true);
         }
     }
 
@@ -8300,13 +8588,13 @@ public class DonConnectWidgetServer
             string[] fields;
             switch (provider)
             {
-                case "donationalerts": fields = new[] { "enabled", "accessToken", "refreshToken", "clientId", "clientSecret", "authMode" }; break;
-                case "streamlabs": fields = new[] { "enabled", "token", "accessToken", "refreshToken", "clientId", "clientSecret", "lastDonationId" }; break;
+                case "donationalerts": fields = new[] { "enabled", "accessToken", "refreshToken", "clientId", "clientSecret", "authMode", "lastDonationId", "userId" }; break;
+                case "streamlabs": fields = new[] { "enabled", "token", "accessToken", "refreshToken", "expiresAtUtc", "clientId", "clientSecret", "lastDonationId" }; break;
                 case "streamelements": fields = new[] { "enabled", "accountId", "jwtToken" }; break;
                 case "donatepayru":
                 case "donatepayeu": fields = new[] { "enabled", "apiKey", "lastTransactionId", "seenDonationIds", "enabledAt" }; break;
                 case "donatex": fields = new[] { "enabled", "accessToken" }; break;
-                case "oda": fields = new[] { "enabled", "accessToken" }; break;
+                case "oda": fields = new[] { "enabled", "accessToken", "refreshToken", "expiresAtUtc", "lastTimestamp", "seenDonationIds", "enabledAt" }; break;
                 case "donatestream": fields = new[] { "enabled", "token", "endpoint" }; break;
                 case "destream": fields = new[] { "enabled", "clientId", "accessToken" }; break;
                 case "generic": fields = new[] { "enabled", "endpoint", "token" }; break;
@@ -8371,6 +8659,32 @@ public class DonConnectWidgetServer
         catch (Exception ex)
         {
             WriteError(stream, 400, "Streamlabs authorization failed: " + ex.Message);
+        }
+    }
+
+    private void AuthorizeOdaEndpoint(NetworkStream stream, string body)
+    {
+        try
+        {
+            JObject request = string.IsNullOrWhiteSpace(body) ? new JObject() : JObject.Parse(body);
+            string login = JsonText(request, "login").Trim();
+            string password = JsonText(request, "password");
+            if (string.IsNullOrWhiteSpace(login) || string.IsNullOrWhiteSpace(password))
+                throw new InvalidOperationException("Введите логин и пароль от аккаунта ODA.");
+
+            var provider = new OdaProvider(BridgeSettings, Logger);
+            bool ok = provider.Login(login, password);
+            if (!ok)
+                throw new InvalidOperationException("ODA отклонил вход. Проверьте логин, пароль, VPN и доступность auth.oda.digital.");
+
+            RestartProvidersInBackground();
+            JObject result = ProviderSettingsForClient();
+            result["authorized"] = true;
+            WriteJson(stream, result);
+        }
+        catch (Exception ex)
+        {
+            WriteError(stream, 400, "ODA authorization failed: " + ex.Message);
         }
     }
 
@@ -11221,49 +11535,59 @@ public class DonConnectWidgetServer
   <title>DonConnect - подключение площадок</title>
   <style>
     * { box-sizing:border-box; }
-    body { margin:0; background:#f4f6f8; color:#17202a; font:15px/1.45 Segoe UI, Arial, sans-serif; }
-    header { position:sticky; top:0; z-index:2; display:flex; align-items:center; justify-content:space-between; gap:12px; padding:14px 22px; background:#111820; color:#fff; }
-    h1 { margin:0; font-size:19px; } header a { color:#bce8d1; font-weight:800; }
+    :root { color-scheme:dark; }
+    body { min-height:100vh; margin:0; background:#161a1f; color:#edf2f7; font:15px/1.45 Segoe UI, Arial, sans-serif; }
+    header { position:sticky; top:0; z-index:2; display:flex; align-items:center; justify-content:space-between; gap:12px; padding:14px 22px; border-bottom:1px solid #303841; background:#0f1419; color:#fff; box-shadow:0 8px 22px rgba(0,0,0,.22); }
+    h1 { margin:0; font-size:19px; } header a { color:#70d9a5; font-weight:800; }
     main { width:min(920px, calc(100% - 28px)); margin:22px auto 90px; }
-    .intro { margin:0 0 16px; color:#536170; }
-    .provider { margin:0 0 9px; border:1px solid #d9e0e7; border-left:4px solid #4d7f71; border-radius:8px; background:#fff; overflow:hidden; }
+    .intro { margin:0 0 16px; color:#aeb7c1; }
+    .provider { margin:0 0 9px; border:1px solid #35404a; border-left:4px solid #3da473; border-radius:8px; background:#20262c; overflow:hidden; box-shadow:0 7px 18px rgba(0,0,0,.14); }
     .provider summary { display:flex; align-items:center; justify-content:space-between; gap:14px; padding:13px 15px; cursor:pointer; list-style:none; font-size:16px; font-weight:900; }
+    .provider summary:hover { background:#262d34; }
     .provider summary::-webkit-details-marker { display:none; }
-    .provider summary::before { content:""\25B6""; color:#1f7a4d; font-size:14px; transition:transform .16s ease; }
+    .provider summary::before { content:""\25B6""; color:#55ce91; font-size:14px; transition:transform .16s ease; }
     .provider[open] summary::before { transform:rotate(90deg); }
     .provider summary > span:first-of-type { flex:1; }
-    .provider-body { display:grid; grid-template-columns:minmax(170px, .75fr) minmax(260px, 1.6fr); gap:18px; padding:3px 16px 16px 43px; border-top:1px solid #edf1f4; }
-    .provider h2 { margin:0 0 6px; font-size:17px; } .provider p { margin:0; color:#667585; font-size:13px; }
-    .health { font-size:13px; font-weight:900; color:#667585; white-space:nowrap; }
-    .health.connected { color:#1f7a4d; } .health.error { color:#b42318; } .health.developing { color:#9a6700; }
-    .health-detail { min-height:20px; margin:0 0 9px; color:#536170; font-size:13px; font-weight:800; }
-    .fees { display:grid; gap:4px; margin-top:12px; padding:10px; border:1px solid #e3e9ef; border-radius:7px; background:#f8fafb; color:#465564; font-size:12px; }
-    .fees b { color:#17202a; font-size:13px; }
-    .fees a { color:#1f6f8b; font-weight:800; text-decoration:none; }
+    .provider-body { display:grid; grid-template-columns:minmax(170px, .75fr) minmax(260px, 1.6fr); gap:18px; padding:13px 16px 16px 43px; border-top:1px solid #35404a; }
+    .provider h2 { margin:0 0 6px; font-size:17px; } .provider p { margin:0; color:#aeb7c1; font-size:13px; }
+    .health { font-size:13px; font-weight:900; color:#aeb7c1; white-space:nowrap; }
+    .health.connected { color:#63d99b; } .health.error { color:#ff8178; } .health.developing { color:#f2c66d; }
+    .health-detail { min-height:20px; margin:0 0 9px; color:#b9c3cd; font-size:13px; font-weight:800; }
+    .fees { display:grid; gap:4px; margin-top:12px; padding:10px; border:1px solid #38434d; border-radius:7px; background:#181d22; color:#b8c2cc; font-size:12px; }
+    .fees b { color:#edf2f7; font-size:13px; }
+    .fees a { color:#75c9e6; font-weight:800; text-decoration:none; }
     .enable { display:flex; align-items:center; gap:8px; margin-top:11px; font-weight:800; } .enable input { width:18px; height:18px; }
     .fields { display:grid; gap:9px; } label { display:grid; gap:4px; font-weight:700; }
-    input[type=""text""], input[type=""password""], select { width:100%; border:1px solid #cbd5df; border-radius:6px; padding:9px 10px; font:inherit; background:#fff; }
-    .hint { padding:9px 10px; border:1px solid #d9e6f2; border-radius:7px; background:#f6faff; color:#3c5267; font-size:12px; font-weight:700; }
-    .hint.warning { border-color:#f0c7bd; background:#fff7f5; color:#9f2d20; }
+    input[type=""text""], input[type=""password""], select { width:100%; border:1px solid #4a5662; border-radius:6px; padding:9px 10px; color:#f5f7fa; font:inherit; background:#12171c; }
+    input::placeholder { color:#7f8a95; opacity:1; }
+    input:focus, select:focus, button:focus-visible, .link:focus-visible, summary:focus-visible { outline:2px solid #55ce91; outline-offset:2px; border-color:#55ce91; }
+    input[type=""checkbox""] { accent-color:#3fb879; }
+    .hint { padding:9px 10px; border:1px solid #3c4d5b; border-radius:7px; background:#18212a; color:#b9c9d6; font-size:12px; font-weight:700; }
+    .hint.warning { border-color:#7d4842; background:#2c1d1b; color:#ffaaa3; }
     .setup-steps { display:grid; gap:12px; counter-reset:setup; }
-    .setup-step { position:relative; display:grid; gap:8px; padding:13px 13px 13px 48px; border:1px solid #d9e0e7; border-radius:8px; background:#fbfcfd; }
-    .setup-step::before { counter-increment:setup; content:counter(setup); position:absolute; left:13px; top:12px; width:25px; height:25px; display:grid; place-items:center; border-radius:50%; background:#1f7a4d; color:#fff; font-weight:900; }
+    .setup-step { position:relative; display:grid; gap:8px; padding:13px 13px 13px 48px; border:1px solid #3a454f; border-radius:8px; background:#181d22; }
+    .setup-step::before { counter-increment:setup; content:counter(setup); position:absolute; left:13px; top:12px; width:25px; height:25px; display:grid; place-items:center; border-radius:50%; background:#2f9f68; color:#fff; font-weight:900; }
     .setup-step h3 { margin:0; font-size:15px; }
-    .setup-step p { margin:0; color:#536170; font-size:13px; }
+    .setup-step p { margin:0; color:#aeb7c1; font-size:13px; }
     .copy-value { display:grid; grid-template-columns:minmax(0,1fr) auto; gap:8px; align-items:center; }
-    .copy-value code { display:block; overflow:auto; padding:11px; border:2px solid #93b9a8; border-radius:7px; background:#fff; color:#10261c; font:700 14px/1.35 Consolas,monospace; user-select:all; white-space:nowrap; }
-    .connected-panel { padding:15px; border:1px solid #9fd4b8; border-radius:8px; background:#ecfdf3; color:#14532d; }
+    .copy-value code { display:block; overflow:auto; padding:11px; border:2px solid #478365; border-radius:7px; background:#101713; color:#b9f4d4; font:700 14px/1.35 Consolas,monospace; user-select:all; white-space:nowrap; }
+    .connected-panel { padding:15px; border:1px solid #3d825e; border-radius:8px; background:#15271e; color:#8fe0b5; }
     .connected-panel h3 { margin:0 0 5px; font-size:16px; }
-    .connected-panel p { margin:0; color:#276749; }
-    .provider-actions { display:flex; flex-wrap:wrap; gap:8px; margin-top:4px; padding-top:10px; border-top:1px solid #e3e9ef; }
-    button.small-danger { border-color:#efb4b4; color:#a61b1b; background:#fff7f7; }
+    .connected-panel p { margin:0; color:#9fd8b8; }
+    .advanced { border:1px solid #3a454f; border-radius:7px; background:#171c21; }
+    .advanced summary { padding:9px 11px; color:#b7c1cb; cursor:pointer; font-weight:800; }
+    .advanced-fields { display:grid; gap:9px; padding:4px 11px 11px; }
+    .provider-actions { display:flex; flex-wrap:wrap; gap:8px; margin-top:4px; padding-top:10px; border-top:1px solid #3a454f; }
+    button.small-danger { border-color:#784743; color:#ffaaa3; background:#2a1d1c; }
     .row { display:flex; flex-wrap:wrap; gap:8px; align-items:center; }
-    button, .link { display:inline-flex; align-items:center; justify-content:center; border:1px solid #b9c4cf; border-radius:7px; padding:8px 11px; background:#fff; color:#17202a; font:inherit; font-weight:800; text-decoration:none; cursor:pointer; }
+    button, .link { display:inline-flex; align-items:center; justify-content:center; border:1px solid #4a5662; border-radius:7px; padding:8px 11px; background:#252c33; color:#edf2f7; font:inherit; font-weight:800; text-decoration:none; cursor:pointer; }
+    button:hover, .link:hover { border-color:#687684; background:#2d353d; }
     button:disabled { opacity:.55; cursor:not-allowed; }
-    button.primary { background:#1f7a4d; border-color:#1f7a4d; color:#fff; }
-    .saved { color:#1f7a4d; font-size:12px; font-weight:800; min-height:17px; }
-    .footer { position:fixed; left:0; right:0; bottom:0; display:flex; align-items:center; justify-content:center; gap:12px; padding:12px; border-top:1px solid #d9e0e7; background:rgba(255,255,255,.96); }
-    #status { color:#536170; font-weight:800; }
+    button.primary { background:#278b5a; border-color:#39aa70; color:#fff; }
+    button.primary:hover { background:#2f9f68; }
+    .saved { color:#63d99b; font-size:12px; font-weight:800; min-height:17px; }
+    .footer { position:fixed; left:0; right:0; bottom:0; display:flex; align-items:center; justify-content:center; gap:12px; padding:12px; border-top:1px solid #343e47; background:rgba(15,20,25,.97); box-shadow:0 -8px 24px rgba(0,0,0,.22); }
+    #status { color:#b9c3cd; font-weight:800; }
     .hidden { display:none !important; }
     @media (max-width:700px) { .provider-body { grid-template-columns:1fr; padding-left:16px; } header { align-items:flex-start; } .health { white-space:normal; text-align:right; } .copy-value { grid-template-columns:1fr; } }
   </style>
@@ -11276,7 +11600,7 @@ public class DonConnectWidgetServer
     <details class=""provider"" data-provider=""donatex""><summary><span>DonateX.gg</span><strong class=""health"" data-health></strong></summary><div class=""provider-body""><div><label class=""enable""><input type=""checkbox"" data-enabled> Подключить</label></div><div class=""fields""><div class=""health-detail"" data-health-detail></div><label>Access token<input type=""password"" data-field=""accessToken"" autocomplete=""off""></label><a class=""link"" href=""https://donatex.gg/streamer/settings"" target=""_blank"" rel=""noreferrer"">Где взять токен</a><div class=""saved"" data-saved></div></div></div></details>
     <details class=""provider"" data-provider=""donatepayru""><summary><span>DonatePay RU</span><strong class=""health"" data-health></strong></summary><div class=""provider-body""><div><label class=""enable""><input type=""checkbox"" data-enabled> Подключить</label></div><div class=""fields""><div class=""health-detail"" data-health-detail></div><label>API key<input type=""password"" data-field=""apiKey"" autocomplete=""off""></label><a class=""link"" href=""https://donatepay.ru/page/api"" target=""_blank"" rel=""noreferrer"">Открыть страницу API</a><div class=""saved"" data-saved></div></div></div></details>
     <details class=""provider"" data-provider=""donatepayeu""><summary><span>DonatePay EU</span><strong class=""health"" data-health></strong></summary><div class=""provider-body""><div><label class=""enable""><input type=""checkbox"" data-enabled> Подключить</label></div><div class=""fields""><div class=""health-detail"" data-health-detail></div><label>API key<input type=""password"" data-field=""apiKey"" autocomplete=""off""></label><a class=""link"" href=""https://donatepay.ru/page/api"" target=""_blank"" rel=""noreferrer"">Открыть страницу API</a><div class=""saved"" data-saved></div></div></div></details>
-    <details class=""provider"" data-provider=""oda""><summary><span>ODA</span><strong class=""health"" data-health></strong></summary><div class=""provider-body""><div><p>Не включайте отдельно те же площадки, которые уже агрегирует ODA, без проверки дублей.</p><label class=""enable""><input type=""checkbox"" data-enabled> Подключить</label></div><div class=""fields""><div class=""health-detail"" data-health-detail></div><label>Access token<input type=""password"" data-field=""accessToken"" autocomplete=""off""></label><a class=""link"" href=""https://opendonationassistant.mintlify.app/auth"" target=""_blank"" rel=""noreferrer"">Инструкция по токену</a><div class=""saved"" data-saved></div></div></div></details>
+    <details class=""provider"" data-provider=""oda""><summary><span>ODA</span><strong class=""health"" data-health></strong></summary><div class=""provider-body""><div><p>ODA уже агрегирует несколько донатных сервисов. Не включайте здесь те же аккаунты отдельно без проверки дублей.</p><label class=""enable""><input type=""checkbox"" data-enabled> Подключить</label><div class=""hint""><b>Безопасный вход.</b> Локальный DonConnect передаёт логин и пароль только на auth.oda.digital, не записывая их в настройки или логи.</div></div><div class=""fields""><div class=""health-detail"" data-health-detail></div><div class=""setup-steps""><section class=""setup-step""><h3>Проверьте аккаунт ODA</h3><p>Убедитесь, что вход на официальном сайте работает и нужные площадки подключены внутри ODA.</p><a class=""link"" href=""https://widgets.oda.digital"" target=""_blank"" rel=""noreferrer"">Открыть ODA</a></section><section class=""setup-step""><h3>Войдите через DonConnect</h3><label>Логин или e-mail ODA<input type=""text"" id=""odaLogin"" autocomplete=""username"" placeholder=""Логин ODA""></label><label>Пароль ODA<input type=""password"" id=""odaPassword"" autocomplete=""current-password"" placeholder=""Пароль не сохраняется""></label><button type=""button"" class=""primary"" id=""authorizeOda"">Подключить ODA</button></section></div><details class=""advanced""><summary>Ручной ввод токенов</summary><div class=""advanced-fields""><p>Используйте только если вы уже получили токены ODA другим способом.</p><label>ID/access token<input type=""password"" data-field=""accessToken"" autocomplete=""off""></label><label>Refresh token<input type=""password"" data-field=""refreshToken"" autocomplete=""off""></label><a class=""link"" href=""https://opendonationassistant.mintlify.app/auth"" target=""_blank"" rel=""noreferrer"">Документация ODA</a></div></details><div class=""saved"" data-saved></div></div></div></details>
     <details class=""provider"" data-provider=""streamelements""><summary><span>StreamElements</span><strong class=""health"" data-health></strong></summary><div class=""provider-body""><div><label class=""enable""><input type=""checkbox"" data-enabled> Подключить</label></div><div class=""fields""><div class=""health-detail"" data-health-detail></div><label>Account ID<input type=""text"" data-field=""accountId"" autocomplete=""off""></label><label>JWT token<input type=""password"" data-field=""jwtToken"" autocomplete=""off""></label><a class=""link"" href=""https://streamelements.com/dashboard/account/channels"" target=""_blank"" rel=""noreferrer"">Аккаунт StreamElements</a><div class=""saved"" data-saved></div></div></div></details>
     <details class=""provider"" data-provider=""streamlabs""><summary><span>Streamlabs</span><strong class=""health"" data-health></strong></summary><div class=""provider-body""><div><p>DonConnect использует официальный Streamlabs API v2 с правом чтения донатов.</p><label class=""enable""><input type=""checkbox"" data-enabled> Подключить</label></div><div class=""fields""><div class=""health-detail"" data-health-detail></div><div class=""setup-steps""><section class=""setup-step""><h3>Скопируйте Redirect URL</h3><div class=""copy-value""><code id=""streamlabsRedirectUrl"">http://127.0.0.1:8598/donconnect/streamlabs/callback/</code><button type=""button"" data-copy-target=""streamlabsRedirectUrl"">Копировать URL</button></div></section><section class=""setup-step""><h3>Создайте приложение Streamlabs</h3><p>Укажите Redirect URL выше. Пока приложение не одобрено Streamlabs, добавьте свой аккаунт в whitelist приложения.</p><div class=""row""><a class=""link"" href=""https://dev.streamlabs.com/docs/register-your-application"" target=""_blank"" rel=""noreferrer"">Инструкция Streamlabs</a><a class=""link"" href=""https://streamlabs.com/dashboard#/settings/api-settings"" target=""_blank"" rel=""noreferrer"">API settings</a></div></section><section class=""setup-step""><h3>Вставьте данные приложения</h3><label>Client ID<input type=""text"" data-field=""clientId"" autocomplete=""off"" placeholder=""Client ID""></label><label>Client Secret<input type=""password"" data-field=""clientSecret"" autocomplete=""off"" placeholder=""Client Secret""></label><label>Готовый access token, если он уже есть<input type=""password"" data-field=""accessToken"" autocomplete=""off"" placeholder=""Необязательно при OAuth""></label></section><section class=""setup-step""><h3>Сохраните и авторизуйтесь</h3><button type=""button"" class=""primary"" id=""authorizeStreamlabs"">Авторизовать Streamlabs</button></section></div><div class=""saved"" data-saved></div></div></div></details>
     <details class=""provider"" data-provider=""donatestream""><summary><span>Donate.Stream</span><strong class=""health"" data-health></strong></summary><div class=""provider-body""><div><label class=""enable""><input type=""checkbox"" data-enabled> Подключить</label></div><div class=""fields""><div class=""health-detail"" data-health-detail></div><label>Token<input type=""password"" data-field=""token"" autocomplete=""off""></label><label>Endpoint, если используется<input type=""text"" data-field=""endpoint"" autocomplete=""off""></label><div class=""saved"" data-saved></div></div></div></details>
@@ -11314,16 +11638,18 @@ public class DonConnectWidgetServer
     function donationAlertsInfo() { const card = document.querySelector('[data-provider=donationalerts]'); const state = currentProviderState.donationalerts || {}; const idInput = card ? card.querySelector('[data-field=clientId]') : null; const secretInput = card ? card.querySelector('[data-field=clientSecret]') : null; const hasClientId = !!(idInput && idInput.value.trim()) || state.clientIdSaved === true; const hasClientSecret = !!(secretInput && secretInput.value.trim()) || state.clientSecretSaved === true; return { card, ready:hasClientId && hasClientSecret, connected:state.accessTokenSaved === true && state.enabled === true }; }
     function updateDonationAlertsHelp(forceWarning) { const help = document.querySelector('[data-da-help]'); const info = donationAlertsInfo(); const setup = document.querySelector('[data-da-setup]'); const connected = document.querySelector('[data-da-connected]'); if (setup) setup.classList.toggle('hidden', info.connected); if (connected) connected.classList.toggle('hidden', !info.connected); if (!help) return; help.className = 'hint' + ((forceWarning || !info.ready) ? ' warning' : ''); help.textContent = info.connected ? 'DonationAlerts подключен. Настройки и токены сохранены локально.' : info.ready ? 'Данные приложения готовы. Нажмите «Авторизовать DonationAlerts».' : 'Выполните четыре шага выше. Redirect URL можно скопировать отдельной кнопкой.'; }
     function applyState(state, refreshInputs) { currentProviderState = state || {}; providerStateLoaded = true; if (saveButton) saveButton.disabled = false; cards.forEach(card => { const key = card.dataset.provider; const item = state && state[key] || {}; const enabled = card.querySelector('[data-enabled]'); if (enabled && refreshInputs !== false) enabled.checked = item.enabled === true; const saved = Object.keys(item).filter(name => name.endsWith('Saved') && item[name] === true).length; const node = card.querySelector('[data-saved]'); if (node) node.textContent = saved ? 'Настройки сохранены' : 'Токен или настройки ещё не сохранены'; const stateView = health(item); const badge = card.querySelector('[data-health]'); if (badge) { badge.textContent = stateView.title; badge.className = 'health ' + stateView.css; } const detail = card.querySelector('[data-health-detail]'); if (detail) detail.textContent = stateView.detail; if (refreshInputs !== false) card.querySelectorAll('[data-field]').forEach(input => { const field = input.dataset.field; if (input.tagName === 'SELECT') { input.value = item[field] || input.dataset.default || input.value || ''; return; } const flag = field + 'Saved'; input.value = ''; input.placeholder = item[flag] ? 'Сохранено, оставьте пустым без изменений' : (input.getAttribute('placeholder') || 'Вставьте значение'); }); }); updateDonationAlertsHelp(false); }
+    function refreshCardInputs(card, state) { if (!card) return; const item = state && state[card.dataset.provider] || {}; const enabled = card.querySelector('[data-enabled]'); if (enabled) enabled.checked = item.enabled === true; card.querySelectorAll('[data-field]').forEach(input => { const field = input.dataset.field; if (input.tagName === 'SELECT') { input.value = item[field] || input.dataset.default || input.value || ''; return; } input.value = ''; input.placeholder = item[field + 'Saved'] ? 'Сохранено, оставьте пустым без изменений' : (input.getAttribute('placeholder') || 'Вставьте значение'); }); if (card.dataset.provider === 'donationalerts') updateDonationAlertsHelp(false); }
     function cardPayload(card) { const item = {}; const enabled = card.querySelector('[data-enabled]'); if (enabled) item.enabled = enabled.checked; card.querySelectorAll('[data-field]').forEach(input => { const value = input.value.trim(); if (value) item[input.dataset.field] = value; }); return { providers:{ [card.dataset.provider]:item } }; }
     function payload() { if (!providerStateLoaded) throw new Error('Сначала дождитесь загрузки текущих подключений.'); const providers = {}; cards.forEach(card => { if (card.dataset.provider) providers[card.dataset.provider] = cardPayload(card).providers[card.dataset.provider]; }); return { providers }; }
     function installProviderActions() { cards.forEach(card => { if (!card.dataset.provider) return; const fields = card.querySelector('.fields'); if (!fields || fields.querySelector('[data-provider-actions]')) return; const actions = document.createElement('div'); actions.className = 'provider-actions'; actions.dataset.providerActions = 'true'; actions.innerHTML = '<button type=""button"" class=""primary"" data-save-provider>Сохранить</button><button type=""button"" class=""small-danger"" data-reset-provider>Сбросить ключи и подключение</button>'; fields.appendChild(actions); actions.querySelector('[data-save-provider]').addEventListener('click', () => saveCard(card)); actions.querySelector('[data-reset-provider]').addEventListener('click', () => resetCard(card)); }); }
-    async function saveCard(card) { if (!providerStateLoaded) return; try { statusEl.textContent = 'Сохраняю ' + card.dataset.provider + '...'; applyState(await json('/donconnect/api/provider-settings', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(cardPayload(card)) }), true); statusEl.textContent = 'Настройки площадки сохранены'; setTimeout(() => load(false), 1200); } catch (error) { statusEl.textContent = error.message; } }
-    async function resetCard(card) { const key = card.dataset.provider; if (!confirm('Удалить сохранённые ключи и заново подключить эту площадку? Остальные площадки не изменятся.')) return; try { statusEl.textContent = 'Сбрасываю подключение...'; applyState(await json('/donconnect/api/provider-reset', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({ provider:key }) }), true); statusEl.textContent = 'Подключение сброшено'; card.open = true; if (key === 'donationalerts') window.open('https://www.donationalerts.com/application/clients', '_blank', 'noopener'); } catch (error) { statusEl.textContent = error.message; } }
+    async function saveCard(card) { if (!providerStateLoaded) return; try { statusEl.textContent = 'Сохраняю ' + card.dataset.provider + '...'; const state = await json('/donconnect/api/provider-settings', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(cardPayload(card)) }); applyState(state, false); refreshCardInputs(card, state); statusEl.textContent = 'Настройки площадки сохранены'; setTimeout(() => load(false), 1200); } catch (error) { statusEl.textContent = error.message; } }
+    async function resetCard(card) { const key = card.dataset.provider; if (!confirm('Удалить сохранённые ключи и заново подключить эту площадку? Остальные площадки не изменятся.')) return; try { statusEl.textContent = 'Сбрасываю подключение...'; const state = await json('/donconnect/api/provider-reset', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({ provider:key }) }); applyState(state, false); refreshCardInputs(card, state); statusEl.textContent = 'Подключение сброшено'; card.open = true; if (key === 'donationalerts') window.open('https://www.donationalerts.com/application/clients', '_blank', 'noopener'); } catch (error) { statusEl.textContent = error.message; } }
     async function copySetupValue(id) { const node = document.getElementById(id); if (!node) return; const value = node.textContent.trim(); try { await navigator.clipboard.writeText(value); statusEl.textContent = 'URL скопирован'; } catch { window.prompt('Скопируйте URL:', value); } }
     async function load(refreshInputs) { try { applyState(await json('/donconnect/api/provider-settings', { cache:'no-store' }), refreshInputs); } catch (error) { if (!providerStateLoaded && saveButton) saveButton.disabled = true; statusEl.textContent = (providerStateLoaded ? '' : 'Не удалось загрузить текущие подключения: ') + error.message; } }
     saveButton.addEventListener('click', async () => { if (!providerStateLoaded) { statusEl.textContent = 'Сначала дождитесь загрузки текущих подключений.'; return; } try { saveButton.disabled = true; statusEl.textContent = 'Сохраняю и переподключаю площадки...'; applyState(await json('/donconnect/api/provider-settings', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload()) }), true); statusEl.textContent = 'Подключения сохранены'; setTimeout(() => load(false), 1500); } catch (error) { statusEl.textContent = error.message; } finally { saveButton.disabled = !providerStateLoaded; } });
-    document.getElementById('authorizeDa').addEventListener('click', async () => { try { if (!providerStateLoaded) { statusEl.textContent = 'Сначала дождитесь загрузки текущих подключений.'; return; } const info = donationAlertsInfo(); if (!info.ready) { if (info.card) info.card.open = true; updateDonationAlertsHelp(true); statusEl.textContent = 'Сначала создайте приложение DonationAlerts и вставьте Client ID + Client Secret.'; return; } statusEl.textContent = 'Сохраняю DonationAlerts и открываю авторизацию...'; applyState(await json('/donconnect/api/provider-settings', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(cardPayload(info.card)) }), true); statusEl.textContent = 'Завершите авторизацию DonationAlerts в открывшемся окне...'; const result = await json('/donconnect/api/provider-authorize-donationalerts', { method:'POST', headers:{'Content-Type':'application/json'}, body:'{}' }); applyState(result, true); statusEl.textContent = result.authorized ? 'DonationAlerts подключен' : 'Авторизация DonationAlerts не завершена'; } catch (error) { statusEl.textContent = error.message; } });
-    document.getElementById('authorizeStreamlabs').addEventListener('click', async () => { const card = document.querySelector('[data-provider=streamlabs]'); try { if (!providerStateLoaded || !card) return; statusEl.textContent = 'Сохраняю Streamlabs и открываю авторизацию...'; applyState(await json('/donconnect/api/provider-settings', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(cardPayload(card)) }), true); const state = currentProviderState.streamlabs || {}; if (!state.clientIdSaved || !state.clientSecretSaved) throw new Error('Сначала вставьте Client ID и Client Secret приложения Streamlabs.'); statusEl.textContent = 'Завершите авторизацию Streamlabs в открывшемся окне...'; const result = await json('/donconnect/api/provider-authorize-streamlabs', { method:'POST', headers:{'Content-Type':'application/json'}, body:'{}' }); applyState(result, true); statusEl.textContent = result.authorized ? 'Streamlabs подключен' : 'Авторизация Streamlabs не завершена'; } catch (error) { statusEl.textContent = error.message; } });
+    document.getElementById('authorizeDa').addEventListener('click', async () => { try { if (!providerStateLoaded) { statusEl.textContent = 'Сначала дождитесь загрузки текущих подключений.'; return; } const info = donationAlertsInfo(); if (!info.ready) { if (info.card) info.card.open = true; updateDonationAlertsHelp(true); statusEl.textContent = 'Сначала создайте приложение DonationAlerts и вставьте Client ID + Client Secret.'; return; } statusEl.textContent = 'Сохраняю DonationAlerts и открываю авторизацию...'; const saved = await json('/donconnect/api/provider-settings', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(cardPayload(info.card)) }); applyState(saved, false); refreshCardInputs(info.card, saved); statusEl.textContent = 'Завершите авторизацию DonationAlerts в открывшемся окне...'; const result = await json('/donconnect/api/provider-authorize-donationalerts', { method:'POST', headers:{'Content-Type':'application/json'}, body:'{}' }); applyState(result, false); refreshCardInputs(info.card, result); statusEl.textContent = result.authorized ? 'DonationAlerts подключен' : 'Авторизация DonationAlerts не завершена'; } catch (error) { statusEl.textContent = error.message; } });
+    document.getElementById('authorizeStreamlabs').addEventListener('click', async () => { const card = document.querySelector('[data-provider=streamlabs]'); try { if (!providerStateLoaded || !card) return; statusEl.textContent = 'Сохраняю Streamlabs и открываю авторизацию...'; const saved = await json('/donconnect/api/provider-settings', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(cardPayload(card)) }); applyState(saved, false); refreshCardInputs(card, saved); const state = currentProviderState.streamlabs || {}; if (!state.clientIdSaved || !state.clientSecretSaved) throw new Error('Сначала вставьте Client ID и Client Secret приложения Streamlabs.'); statusEl.textContent = 'Завершите авторизацию Streamlabs в открывшемся окне...'; const result = await json('/donconnect/api/provider-authorize-streamlabs', { method:'POST', headers:{'Content-Type':'application/json'}, body:'{}' }); applyState(result, false); refreshCardInputs(card, result); statusEl.textContent = result.authorized ? 'Streamlabs подключен' : 'Авторизация Streamlabs не завершена'; } catch (error) { statusEl.textContent = error.message; } });
+    document.getElementById('authorizeOda').addEventListener('click', async event => { const button = event.currentTarget; const loginInput = document.getElementById('odaLogin'); const passwordInput = document.getElementById('odaPassword'); const card = document.querySelector('[data-provider=oda]'); const login = loginInput ? loginInput.value.trim() : ''; const password = passwordInput ? passwordInput.value : ''; if (!login || !password) { statusEl.textContent = 'Введите логин и пароль ODA.'; if (card) card.open = true; return; } try { button.disabled = true; statusEl.textContent = 'Подключаю ODA и проверяю токены...'; const result = await json('/donconnect/api/provider-authorize-oda', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({ login, password }) }); if (loginInput) loginInput.value = ''; if (passwordInput) passwordInput.value = ''; applyState(result, false); refreshCardInputs(card, result); statusEl.textContent = result.authorized ? 'ODA подключен. Пароль не сохранён.' : 'ODA не подключен'; setTimeout(() => load(false), 1200); } catch (error) { if (passwordInput) passwordInput.value = ''; statusEl.textContent = error.message; } finally { button.disabled = false; } });
     document.querySelectorAll('[data-provider=donationalerts] [data-field]').forEach(input => input.addEventListener('input', () => updateDonationAlertsHelp(false)));
     document.querySelectorAll('[data-copy-target]').forEach(button => button.addEventListener('click', () => copySetupValue(button.dataset.copyTarget)));
     installProviderActions(); renderFees(); load(true); setInterval(() => load(false), 5000);
@@ -11435,7 +11761,7 @@ public class DonConnectWidgetServer
   </style>
 </head>
 <body>
-  <header><div class=""brand-title""><h1>DonConnect Editors</h1><span class=""version-badge"">0.13.0-beta.3.19</span></div><div class=""header-actions""><a class=""header-link"" id=""providersLink"" href=""/donconnect/providers"">Providers</a><label class=""language""><span id=""languageLabel"">Language</span><select id=""languageSelect""><option value=""en"">English</option><option value=""ru"">&#1056;&#1091;&#1089;&#1089;&#1082;&#1080;&#1081;</option><option value=""uk"">&#1059;&#1082;&#1088;&#1072;&#1111;&#1085;&#1089;&#1100;&#1082;&#1072;</option></select></label></div></header>  <main>
+  <header><div class=""brand-title""><h1>DonConnect Editors</h1><span class=""version-badge"">0.13.0-beta.3.21</span></div><div class=""header-actions""><a class=""header-link"" id=""providersLink"" href=""/donconnect/providers"">Providers</a><label class=""language""><span id=""languageLabel"">Language</span><select id=""languageSelect""><option value=""en"">English</option><option value=""ru"">&#1056;&#1091;&#1089;&#1089;&#1082;&#1080;&#1081;</option><option value=""uk"">&#1059;&#1082;&#1088;&#1072;&#1111;&#1085;&#1089;&#1100;&#1082;&#1072;</option></select></label></div></header>  <main>
     <section class=""controls"">
       <nav class=""tabs""><button class=""tab active"" data-tab=""donation"">Donation</button><button class=""tab"" data-tab=""goal"">Goal</button><button class=""tab"" data-tab=""milestones"">Goal milestones</button><button class=""tab"" data-tab=""timer"">Timer</button><button class=""tab"" data-tab=""credits"">Credits</button><button class=""tab"" data-tab=""leaderboard"">Leaderboard</button><button class=""tab"" data-tab=""filter"">Blocked</button><button class=""tab"" data-tab=""history"">OBS Dock</button></nav>
 

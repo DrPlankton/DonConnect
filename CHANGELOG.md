@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.13.0-beta.3.21 - local DonationAlerts hotfix
+
+- Replaced DonationAlerts `ClientWebSocket` event delivery with the official `/api/v1/alerts/donations` REST endpoint, avoiding `System.Net.WebSockets.WebSocketProtocolComponent` initialization failures on affected Windows systems.
+- DonConnect checks for new donations every five seconds, remaining well below the documented API limit of 60 requests per minute.
+- Added persisted last-donation tracking and a safe baseline: a fresh installation does not replay old history, while reauthorizing the same account keeps its cursor and catches donations received during downtime.
+- Large backlogs are scanned through up to 45 history pages without advancing the cursor before a safe boundary is found; `429` responses honor `Retry-After`.
+- On stop or reconnect, the previous DonationAlerts polling loop finishes before the new one starts and can no longer advance the cursor silently.
+- Refreshed access tokens are now revalidated through the DonationAlerts profile endpoint; ordinary network failures are no longer reported as successful refreshes.
+- Only authorizing a different account or fully resetting DonationAlerts clears the saved history cursor.
+
+## 0.13.0-beta.3.20 - local test build
+
+- Reworked the provider connection page in DonConnect's dark theme, including cards, inputs, status messages, and the mobile layout.
+- Streamlabs now validates a real Donations API JSON response, rejects redirects to the public website, and proactively refreshes OAuth access tokens.
+- Fixed Streamlabs diagnostics to use the current `accessToken` setting while retaining legacy `token` compatibility.
+- Added local ODA sign-in with account login/e-mail and password. The password is sent directly to ODA, never persisted, and cleared from the form after each attempt.
+- ODA now persists and refreshes its access/ID and refresh tokens, validates them through the History API, and accepts payment events only.
+- ODA `major` + `minor` amounts are parsed as decimals, so `2` and `99` become `2.99` rather than `299`.
+- Initial ODA synchronization now baselines only the newest events instead of replaying older history pages as fresh donations.
+- Manually replacing an OAuth token no longer reuses the refresh token or expiry timestamp from a previously connected account.
+- Saving or resetting one provider no longer clears unsaved fields in other cards, and required credentials are validated before settings are written.
+
 ## 0.13.0-beta.3.19 - DonConnect Beta 3 Hotfix 19
 
 - Update checks now run once per Streamer.bot launch and no longer post update messages to chat.

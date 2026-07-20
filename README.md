@@ -35,12 +35,15 @@ DonConnect is a Streamer.bot extension for receiving donations from several serv
 4. The unified provider connection page will open in your browser.
 5. For DonationAlerts, follow the four large steps in its card: copy the Redirect URL, create an app, paste Client ID and Client Secret, then authorize.
 6. For Streamlabs, create an OAuth app, use `http://127.0.0.1:8598/donconnect/streamlabs/callback/`, whitelist your account while the app is unapproved, paste Client ID and Client Secret, then authorize.
-7. Other provider cards now have their own Save and Reset buttons. The footer button still saves all providers together.
-8. Return to Streamer.bot and run `DonConnect - Widget Editor`.
+7. For ODA, enter the login/e-mail and password for the ODA account and click **Connect ODA**. Local DonConnect forwards the password only to `auth.oda.digital`, never writes it to settings or logs, and clears it from the form after the attempt.
+8. Other provider cards have their own Save and Reset buttons. The footer button still saves all providers together.
+9. Return to Streamer.bot and run `DonConnect - Widget Editor`.
 
 Provider rows are collapsible. Each header shows the current connection status, while diagnostic errors are displayed inside the row. The widget editor also has a **Connect providers** shortcut back to this page.
 
 Beta 3 no longer bundles shared DonationAlerts application credentials. Each user creates their own DonationAlerts app, and the keys stay only in local DonConnect settings.
+
+DonationAlerts now receives new donations through the official REST API at roughly five-second intervals. This provider no longer depends on the Windows WebSocket component, so a `WebSocketProtocolComponent` failure does not require reinstalling Windows or recreating the DA application.
 
 Useful links:
 
@@ -57,6 +60,7 @@ The provider page includes direct links to the relevant service dashboards and A
 - DonatePay EU: https://donatepay.ru/page/api
 - DonatePay/DonationPay API docs: https://api.donationpay.org/documentation/
 - DonateX.gg: https://donatex.gg/
+- ODA can be connected with the regular account login on DonConnect's local provider page; manual token fields remain available under the advanced section.
 - ODA docs: https://opendonationassistant.mintlify.app/auth
 - Donate.Stream: https://donate.stream/
 
