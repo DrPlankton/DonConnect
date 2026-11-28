@@ -17,7 +17,7 @@ public class CPHInline
 {
     private static DonationBridgeRuntime Runtime;
     private static readonly object GlobalDedupeLock = new object();
-    private const string CurrentVersion = "0.13.0-beta.3.21";
+    private const string CurrentVersion = "0.13.0-beta.3.22";
     private const string UpdateFeedUrl = "https://raw.githubusercontent.com/DrPlankton/DonConnect/main/version.json";
 
     public void Init()
@@ -223,7 +223,7 @@ public class CPHInline
 
         Runtime.Settings.Set(providerKey + ".apiKey", apiKey.Trim(), true);
         Runtime.Settings.Set(providerKey + ".apiHost", FirstNonEmpty(apiHost, "https://donatepay.ru").Trim().TrimEnd('/'), true);
-        Runtime.Settings.Set(providerKey + ".pollSeconds", FirstNonEmpty(ReadArg("donatePayPollSeconds"), "20").Trim(), true);
+        Runtime.Settings.Set(providerKey + ".pollSeconds", FirstNonEmpty(ReadArg("donatePayPollSeconds"), "25").Trim(), true);
         Runtime.Settings.Set(providerKey + ".lastTransactionId", "", true);
         Runtime.Settings.Set(providerKey + ".seenDonationIds", "", true);
         Runtime.Settings.Set(providerKey + ".enabledAt", DateTime.UtcNow.ToString("o"), true);
@@ -1756,7 +1756,11 @@ public class CPHInline
                 string skipped = Settings.Get(key + ".diagnostics.skipped", "");
                 string apiStatus = Settings.Get(key + ".diagnostics.apiStatus", "");
                 string apiMessage = Settings.Get(key + ".diagnostics.apiMessage", "");
+                string transport = Settings.Get(key + ".diagnostics.transport", "n/a");
+                string channel = Settings.Get(key + ".diagnostics.channel", "");
                 lines.Add("  host=" + ShortError(host));
+                lines.Add("  transport=" + ShortError(transport)
+                    + (string.IsNullOrWhiteSpace(channel) ? "" : ", channel=" + ShortError(channel)));
                 if (!string.IsNullOrWhiteSpace(root) || !string.IsNullOrWhiteSpace(shape) || !string.IsNullOrWhiteSpace(skipped))
                     lines.Add("  root=" + ShortError(root) + ", first=" + ShortError(shape) + ", skipped=" + ShortError(skipped));
                 if (!string.IsNullOrWhiteSpace(apiStatus) || !string.IsNullOrWhiteSpace(apiMessage))
@@ -3422,7 +3426,7 @@ public static class DonConnectNetwork
         Configure();
         int safeTimeout = Math.Max(1000, timeoutMs);
         request.Accept = "application/json";
-        request.UserAgent = "DonConnect/0.13.0-beta.3.21";
+        request.UserAgent = "DonConnect/0.13.0-beta.3.22";
         request.Timeout = safeTimeout;
         request.ReadWriteTimeout = safeTimeout;
         request.KeepAlive = false;
@@ -5018,6 +5022,13 @@ public class DonatePayProvider : IDonationProvider
     private readonly BridgeSettings Settings;
     private readonly BridgeLogger Logger;
     private CancellationTokenSource Cancellation;
+    private RawWebSocketClient Socket;
+    private readonly object ApiWindowLock = new object();
+    private readonly object SeenLock = new object();
+    private HashSet<string> SeenIds;
+    private bool cursorInit;
+    private bool baselineOnly;
+    private DateTime enabledAtUtc = DateTime.MinValue;
 
     public string ProviderName { get { return ProviderDisplayName; } }
     public event Action<UnifiedDonationEvent> DonationReceived;
@@ -5044,17 +5055,28 @@ public class DonatePayProvider : IDonationProvider
             return Task.FromResult(0);
         }
 
+        lock (SeenLock)
+            SeenIds = LoadSeenIds();
+
+        cursorInit = false;
         Cancellation = new CancellationTokenSource();
+        CancellationToken loopToken = Cancellation.Token;
         ProviderDiagnostics.Started(Settings, ProviderKey);
-        Task.Run(() => PollLoop(apiKey, Cancellation.Token));
-        Logger.Info(ProviderDisplayName + " polling запущен.");
+        Task.Run(() => RunLoop(apiKey, loopToken));
+        Logger.Info(ProviderDisplayName + ": наблюдение донатов запущено.");
         return Task.FromResult(0);
     }
 
     public Task DisconnectAsync()
     {
-        if (Cancellation != null)
-            Cancellation.Cancel();
+        try
+        {
+            if (Cancellation != null)
+                Cancellation.Cancel();
+            CloseSocket();
+        }
+        catch { }
+
         ProviderDiagnostics.Stopped(Settings, ProviderKey);
         return Task.FromResult(0);
     }
@@ -5067,6 +5089,9 @@ public class DonatePayProvider : IDonationProvider
 
         try
         {
+            if (!ReserveApiWindow())
+                return Task.FromResult(true);
+
             HttpGetJson(ApiBase() + "/api/v1/user?access_token=" + Uri.EscapeDataString(apiKey));
             Logger.Info(ProviderDisplayName + ": API key успешно проверен.");
             return Task.FromResult(true);
@@ -5078,66 +5103,79 @@ public class DonatePayProvider : IDonationProvider
         }
     }
 
-    private async Task PollLoop(string apiKey, CancellationToken token)
+    // Основной транспорт — Centrifugo WebSocket (push, без REST-лимитов).
+    // REST /api/v1/transactions остаётся резервным режимом и вызывается
+    // не чаще официального лимита DonatePay (1 запрос в 20 секунд на IP).
+    private async Task RunLoop(string apiKey, CancellationToken token)
     {
-        string lastId = Settings.Get(ProviderKey + ".lastTransactionId", "");
-        var seenIds = LoadSeenIds();
-        bool baselineOnly = string.IsNullOrWhiteSpace(lastId) && seenIds.Count == 0;
-        DateTime acceptFrom = DateTime.UtcNow.AddMinutes(-5);
-        DateTime enabledAt = SafeDate(Settings.Get(ProviderKey + ".enabledAt", DateTime.UtcNow.ToString("o"))).AddSeconds(-10);
-        TimeSpan pollDelay = TimeSpan.FromSeconds(PollSeconds());
+        int socketFailures = 0;
+        DateTime lastSocketAttemptUtc = DateTime.MinValue;
+        bool socketRetryPending = false;
+        int socketRetryDelayMs = 0;
 
         while (!token.IsCancellationRequested)
         {
-            try
+            string socketUrl = CentrifugoUrl();
+
+            if (!string.IsNullOrEmpty(socketUrl) && socketFailures < 3)
             {
-                Settings.Set(ProviderKey + ".diagnostics.nextRetryAt", "now", true);
-                List<UnifiedDonationEvent> donations = FetchDonations(apiKey, lastId);
-                ProviderDiagnostics.PollOk(Settings, ProviderKey, donations.Count);
-                Settings.Set(ProviderKey + ".diagnostics.polling", "started", true);
-                Settings.Set(ProviderKey + ".diagnostics.lastFetchAt", DateTime.UtcNow.ToString("o"), true);
-                Settings.Set(ProviderKey + ".diagnostics.lastFetchCount", donations.Count.ToString(CultureInfo.InvariantCulture), true);
-                Settings.Set(ProviderKey + ".diagnostics.lastNewCount", "0", true);
-                Settings.Set(ProviderKey + ".diagnostics.lastError", "none", true);
-                Settings.Set(ProviderKey + ".diagnostics.seenCount", seenIds.Count.ToString(CultureInfo.InvariantCulture), true);
-                Logger.Debug(ProviderDisplayName + ": fetched " + donations.Count.ToString(CultureInfo.InvariantCulture) + " donations.");
-                string newestId = lastId;
-                int newCount = 0;
-
-                foreach (var donation in donations)
+                lastSocketAttemptUtc = DateTime.UtcNow;
+                try
                 {
-                    if (!string.IsNullOrWhiteSpace(donation.DonationId))
-                        newestId = donation.DonationId;
+                    TimeSpan socketLifetime = ConnectAndListen(apiKey, socketUrl, token);
+                    ProviderDiagnostics.Disconnected(Settings, ProviderKey, "centrifugo connection closed");
 
-                    string seenId = BuildSeenId(donation);
-                    if (seenIds.Contains(seenId))
-                        continue;
-
-                    seenIds.Add(seenId);
-                    bool isFreshAfterSetup = donation.Timestamp >= enabledAt && donation.Timestamp >= acceptFrom;
-                    if ((!baselineOnly || isFreshAfterSetup) && DonationReceived != null)
+                    if (socketLifetime >= TimeSpan.FromSeconds(45))
                     {
-                        newCount++;
-                        DonationReceived(donation);
+                        socketFailures = 0;
+                        Logger.Warn(ProviderDisplayName + ": Centrifugo закрыл соединение, переподключение.");
+                        await DelaySafe(3000, token);
                     }
+                    else
+                    {
+                        socketFailures++;
+                        Logger.Warn(ProviderDisplayName + ": Centrifugo закрыл соединение сразу после подписки ("
+                            + socketFailures + "), переподключение с паузой.");
+                        await DelaySafe(Math.Min(5000 * socketFailures, 60000), token);
+                    }
+                    continue;
                 }
-                Settings.Set(ProviderKey + ".diagnostics.lastNewCount", newCount.ToString(CultureInfo.InvariantCulture), true);
-                SaveSeenIds(seenIds);
-                Settings.Set(ProviderKey + ".diagnostics.seenCount", seenIds.Count.ToString(CultureInfo.InvariantCulture), true);
-
-                if (!string.IsNullOrWhiteSpace(newestId) && newestId != lastId)
+                catch (OperationCanceledException)
                 {
-                    lastId = newestId;
-                    Settings.Set(ProviderKey + ".lastTransactionId", lastId, true);
+                    return;
+                }
+                catch (Exception ex)
+                {
+                    socketFailures++;
+                    ProviderDiagnostics.Disconnected(Settings, ProviderKey, ex.Message);
+                    Settings.Set(ProviderKey + ".diagnostics.lastError", ex.Message, true);
+                    Logger.Warn(ProviderDisplayName + ": Centrifugo недоступен (" + socketFailures + "). " + ex.Message);
+
+                    if (IsInvalidTokenMessage(ex.Message))
+                    {
+                        Settings.Set(ProviderKey + ".diagnostics.polling", "stopped-invalid-token", true);
+                        Settings.Set(ProviderKey + ".diagnostics.nextRetryAt", "n/a", true);
+                        Logger.Warn(ProviderDisplayName + ": API key отклонен сервисом. Проверьте ключ из DonatePay -> API -> Your API key.");
+                        return;
+                    }
+
+                    socketRetryDelayMs = Math.Min(5000 * socketFailures, 60000);
+                    Settings.Set(ProviderKey + ".diagnostics.nextRetryAt", DateTime.UtcNow.AddMilliseconds(socketRetryDelayMs).ToString("o"), true);
+                    socketRetryPending = true;
                 }
 
-                if (baselineOnly)
+                if (socketRetryPending)
                 {
-                    baselineOnly = false;
-                    Logger.Info(ProviderDisplayName + ": текущая история отмечена, новые донаты будут отправляться в Streamer.bot.");
+                    await DelaySafe(socketRetryDelayMs, token);
+                    continue;
                 }
             }
-            catch (TaskCanceledException)
+
+            try
+            {
+                PollOnce(apiKey);
+            }
+            catch (OperationCanceledException)
             {
                 return;
             }
@@ -5145,13 +5183,7 @@ public class DonatePayProvider : IDonationProvider
             {
                 ProviderDiagnostics.Disconnected(Settings, ProviderKey, ex.Message);
                 Settings.Set(ProviderKey + ".diagnostics.lastError", ex.Message, true);
-                if (ex.Message.IndexOf("429", StringComparison.OrdinalIgnoreCase) >= 0
-                    || ex.Message.IndexOf("Too Many Requests", StringComparison.OrdinalIgnoreCase) >= 0)
-                {
-                    pollDelay = TimeSpan.FromMinutes(5);
-                    Settings.Set(ProviderKey + ".diagnostics.nextRetryAt", DateTime.UtcNow.Add(pollDelay).ToString("o"), true);
-                }
-                if (ex.Message.IndexOf("Incorrect token", StringComparison.OrdinalIgnoreCase) >= 0)
+                if (IsInvalidTokenMessage(ex.Message))
                 {
                     Settings.Set(ProviderKey + ".diagnostics.polling", "stopped-invalid-token", true);
                     Settings.Set(ProviderKey + ".diagnostics.nextRetryAt", "n/a", true);
@@ -5161,63 +5193,490 @@ public class DonatePayProvider : IDonationProvider
                 Logger.Warn(ProviderDisplayName + ": ошибка polling. " + ex.Message);
             }
 
-            await Task.Delay(pollDelay, token);
-            pollDelay = TimeSpan.FromSeconds(PollSeconds());
+            if (socketFailures >= 3 && !string.IsNullOrEmpty(socketUrl)
+                && (DateTime.UtcNow - lastSocketAttemptUtc) > TimeSpan.FromMinutes(5))
+                socketFailures = 0;
+
+            await DelaySafe(PollSeconds() * 1000, token);
         }
+    }
+
+    private TimeSpan ConnectAndListen(string apiKey, string socketUrl, CancellationToken token)
+    {
+        DateTime startedUtc = DateTime.UtcNow;
+        string connToken = RequestSocketToken(apiKey, null, null);
+        string userId = JwtClaim(connToken, "sub");
+        if (string.IsNullOrWhiteSpace(userId))
+            userId = Settings.Get(ProviderKey + ".userId", "");
+        if (string.IsNullOrWhiteSpace(userId))
+            throw new Exception("DonatePay: не удалось определить user ID для канала Centrifugo.");
+        Settings.Set(ProviderKey + ".userId", userId, true);
+        string channel = "$public:" + userId;
+
+        var socket = new RawWebSocketClient();
+        Socket = socket;
+        try
+        {
+            socket.Connect(socketUrl, 15000);
+
+            socket.SendText("{\"params\":{\"token\":\"" + JsonEscape(connToken) + "\"},\"id\":1}");
+            JObject connectJson = ParseObject(ReceiveOrThrow(socket, token, "connect"), "connect");
+            ThrowIfCentrifugoError(connectJson, "подключение");
+
+            string clientId = SafeString(connectJson["result"] != null ? connectJson["result"]["client"] : null);
+            if (string.IsNullOrWhiteSpace(clientId))
+                throw new Exception("DonatePay Centrifugo: пустой client id в ответе подключения.");
+
+            JToken result = connectJson["result"];
+            bool expires = result != null && SafeString(result["expires"]).Equals("true", StringComparison.OrdinalIgnoreCase);
+            int ttl = SafeInt(result != null ? result["ttl"] : null);
+            DateTime sessionDeadline = expires && ttl > 120
+                ? DateTime.UtcNow.AddSeconds(ttl - 60)
+                : DateTime.MaxValue;
+
+            string subToken = RequestSocketToken(apiKey, channel, clientId);
+            socket.SendText("{\"params\":{\"channel\":\"" + JsonEscape(channel) + "\",\"token\":\"" + JsonEscape(subToken) + "\"},\"method\":1,\"id\":2}");
+            JObject subJson = ParseObject(ReceiveOrThrow(socket, token, "subscribe"), "subscribe");
+            ThrowIfCentrifugoError(subJson, "подписка");
+
+            Settings.Set(ProviderKey + ".diagnostics.transport", "centrifugo", true);
+            Settings.Set(ProviderKey + ".diagnostics.polling", "started", true);
+            Settings.Set(ProviderKey + ".diagnostics.channel", channel, true);
+            Settings.Set(ProviderKey + ".diagnostics.lastError", "none", true);
+            Settings.Set(ProviderKey + ".diagnostics.nextRetryAt", "now", true);
+            ProviderDiagnostics.Connected(Settings, ProviderKey);
+            Logger.Info(ProviderDisplayName + ": Centrifugo подключен, канал " + channel + ".");
+
+            while (!token.IsCancellationRequested)
+            {
+                string frame = ReceiveOrThrow(socket, token, "ожидание событий");
+                if (frame == null)
+                    break;
+                if (frame.Length > 0)
+                    HandleFrame(frame);
+                if (DateTime.UtcNow >= sessionDeadline)
+                {
+                    Logger.Info(ProviderDisplayName + ": сессия Centrifugo истекает, обновляю токен.");
+                    break;
+                }
+            }
+
+            return DateTime.UtcNow - startedUtc;
+        }
+        finally
+        {
+            CloseSocket();
+        }
+    }
+
+    // Отмена выполняется через Abort(): блокирующий Read бросит исключение,
+    // которое здесь переводится обратно в OperationCanceledException.
+    private static string ReceiveOrThrow(RawWebSocketClient socket, CancellationToken token, string stage)
+    {
+        try
+        {
+            return socket.ReceiveText();
+        }
+        catch (Exception ex)
+        {
+            if (token.IsCancellationRequested)
+                throw new OperationCanceledException(stage, ex);
+            if (ex is EndOfStreamException || ex is System.Net.Sockets.SocketException)
+                return null;
+            throw;
+        }
+    }
+
+    private void HandleFrame(string raw)
+    {
+        foreach (string line in raw.Split(new[] { '\n' }, StringSplitOptions.RemoveEmptyEntries))
+        {
+            try
+            {
+                HandleSingleFrame(line);
+            }
+            catch (Exception ex)
+            {
+                Logger.Warn(ProviderDisplayName + ": не удалось разобрать событие Centrifugo. " + ex.Message);
+            }
+        }
+    }
+
+    private void HandleSingleFrame(string line)
+    {
+        JObject root;
+        try
+        {
+            root = JObject.Parse(line);
+        }
+        catch
+        {
+            return;
+        }
+
+        JToken result = root["result"];
+        if (result == null)
+            return;
+
+        JToken data = result["data"];
+        JToken notification = data == null
+            ? null
+            : (data["data"] != null ? data["data"]["notification"] : null) ?? data["notification"];
+        if (notification == null)
+            return;
+
+        string type = SafeString(notification["type"]);
+        if (!string.IsNullOrEmpty(type) && !type.Equals("donation", StringComparison.OrdinalIgnoreCase))
+            return;
+
+        JToken vars = notification["vars"];
+        decimal amount = SafeDecimal(FirstNonEmpty(
+            SafeString(notification["sum"]),
+            SafeString(vars != null ? vars["sum"] : null)));
+        if (amount <= 0)
+            return;
+
+        string userName = FirstNonEmpty(
+            SafeString(notification["what"]),
+            SafeString(vars != null ? vars["name"] : null),
+            "Anonymous");
+        string currency = FirstNonEmpty(
+            SafeString(vars != null ? vars["currency"] : null),
+            SafeString(notification["currency"]),
+            "RUB");
+
+        var donation = new UnifiedDonationEvent
+        {
+            Source = ProviderDisplayNameForHost(),
+            ProviderName = ProviderDisplayNameForHost(),
+            EventType = "donation",
+            DonationId = SafeString(notification["id"]),
+            UserName = userName,
+            Amount = amount,
+            Currency = currency,
+            Message = FirstNonEmpty(
+                SafeString(vars != null ? vars["comment"] : null),
+                SafeString(notification["comment"])),
+            Timestamp = DateTime.UtcNow,
+            IsAnonymous = userName == "Anonymous",
+            RawJson = notification.ToString(Formatting.None)
+        };
+
+        string seenId = "dp-" + (string.IsNullOrWhiteSpace(donation.DonationId) ? BuildSeenId(donation) : donation.DonationId);
+        if (!MarkSeen(seenId))
+            return;
+
+        Settings.Set(ProviderKey + ".diagnostics.lastFetchAt", DateTime.UtcNow.ToString("o"), true);
+        Settings.Set(ProviderKey + ".diagnostics.lastFetchCount", "1", true);
+        Settings.Set(ProviderKey + ".diagnostics.lastNewCount", "1", true);
+        Settings.Set(ProviderKey + ".diagnostics.lastError", "none", true);
+        Logger.Info(ProviderDisplayName + ": донат " + donation.Amount.ToString(CultureInfo.InvariantCulture) + " "
+            + donation.Currency + " от " + donation.UserName + ".");
+
+        if (DonationReceived != null)
+            DonationReceived(donation);
+    }
+
+    private void PollOnce(string apiKey)
+    {
+        if (!cursorInit)
+        {
+            lock (SeenLock)
+            {
+                if (SeenIds == null)
+                    SeenIds = LoadSeenIds();
+                baselineOnly = string.IsNullOrWhiteSpace(Settings.Get(ProviderKey + ".lastTransactionId", "")) && SeenIds.Count == 0;
+            }
+            enabledAtUtc = SafeDate(Settings.Get(ProviderKey + ".enabledAt", DateTime.UtcNow.ToString("o"))).AddSeconds(-10);
+            cursorInit = true;
+        }
+
+        Settings.Set(ProviderKey + ".diagnostics.transport", "rest-polling", true);
+
+        if (!ReserveApiWindow())
+            return;
+
+        string afterId = Settings.Get(ProviderKey + ".lastTransactionId", "");
+        HashSet<string> seenIds;
+        lock (SeenLock)
+        {
+            if (SeenIds == null)
+                SeenIds = LoadSeenIds();
+            seenIds = SeenIds;
+        }
+        DateTime acceptFrom = DateTime.UtcNow.AddMinutes(-5);
+
+        List<UnifiedDonationEvent> donations = FetchDonations(apiKey, afterId);
+        ProviderDiagnostics.PollOk(Settings, ProviderKey, donations.Count);
+        Settings.Set(ProviderKey + ".diagnostics.polling", "started", true);
+        Settings.Set(ProviderKey + ".diagnostics.lastFetchAt", DateTime.UtcNow.ToString("o"), true);
+        Settings.Set(ProviderKey + ".diagnostics.lastFetchCount", donations.Count.ToString(CultureInfo.InvariantCulture), true);
+        Settings.Set(ProviderKey + ".diagnostics.lastNewCount", "0", true);
+        Settings.Set(ProviderKey + ".diagnostics.lastError", "none", true);
+        Settings.Set(ProviderKey + ".diagnostics.seenCount", seenIds.Count.ToString(CultureInfo.InvariantCulture), true);
+        Logger.Debug(ProviderDisplayName + ": fetched " + donations.Count.ToString(CultureInfo.InvariantCulture) + " donations.");
+
+        string newestId = afterId;
+        int newCount = 0;
+        // Если REST-курсора нет (донаты приходили по Centrifugo, а id нотификаций
+        // и транзакций — разные последовательности), выдаём только свежие записи.
+        bool freshOnly = baselineOnly || string.IsNullOrWhiteSpace(afterId);
+        var toEmit = new List<UnifiedDonationEvent>();
+
+        lock (SeenLock)
+        {
+            foreach (var donation in donations)
+            {
+                if (!string.IsNullOrWhiteSpace(donation.DonationId))
+                    newestId = donation.DonationId;
+
+                string seenId = BuildSeenId(donation);
+                if (seenIds.Contains(seenId))
+                    continue;
+
+                seenIds.Add(seenId);
+                bool isFreshAfterSetup = donation.Timestamp >= enabledAtUtc && donation.Timestamp >= acceptFrom;
+                if (!freshOnly || isFreshAfterSetup)
+                    toEmit.Add(donation);
+            }
+
+            SaveSeenIds(seenIds);
+        }
+
+        foreach (var donation in toEmit)
+        {
+            newCount++;
+            if (DonationReceived != null)
+                DonationReceived(donation);
+        }
+
+        Settings.Set(ProviderKey + ".diagnostics.lastNewCount", newCount.ToString(CultureInfo.InvariantCulture), true);
+        Settings.Set(ProviderKey + ".diagnostics.seenCount", seenIds.Count.ToString(CultureInfo.InvariantCulture), true);
+
+        if (!string.IsNullOrWhiteSpace(newestId) && newestId != afterId)
+            Settings.Set(ProviderKey + ".lastTransactionId", newestId, true);
+
+        if (baselineOnly)
+        {
+            baselineOnly = false;
+            Logger.Info(ProviderDisplayName + ": текущая история отмечена, новые донаты будут отправляться в Streamer.bot.");
+        }
+    }
+
+    private bool MarkSeen(string id)
+    {
+        lock (SeenLock)
+        {
+            if (SeenIds == null)
+                SeenIds = LoadSeenIds();
+            if (SeenIds.Contains(id))
+                return false;
+            SeenIds.Add(id);
+            SaveSeenIds(SeenIds);
+            return true;
+        }
+    }
+
+    // Единое окно для всех запросов к /api/v1 этого провайдера: DonatePay
+    // разрешает 1 запрос в 20 секунд на IP. Окно переживает рестарты
+    // провайдера, поэтому состояния хранятся в Settings.
+    private bool ReserveApiWindow()
+    {
+        lock (ApiWindowLock)
+        {
+            DateTime now = DateTime.UtcNow;
+            DateTime earliest = now;
+
+            DateTime persisted;
+            if (DateTime.TryParse(Settings.Get(ProviderKey + ".diagnostics.nextApiCallAt", ""), null, DateTimeStyles.RoundtripKind, out persisted)
+                && persisted > now)
+                earliest = persisted;
+
+            DateTime lastCall;
+            if (DateTime.TryParse(Settings.Get(ProviderKey + ".diagnostics.lastApiCallAt", ""), null, DateTimeStyles.RoundtripKind, out lastCall))
+            {
+                DateTime nextAllowed = lastCall.AddSeconds(21);
+                if (nextAllowed > earliest)
+                    earliest = nextAllowed;
+            }
+
+            if (earliest > now)
+            {
+                Settings.Set(ProviderKey + ".diagnostics.nextRetryAt", earliest.ToString("o"), true);
+                return false;
+            }
+
+            Settings.Set(ProviderKey + ".diagnostics.lastApiCallAt", now.ToString("o"), true);
+            Settings.Set(ProviderKey + ".diagnostics.nextApiCallAt", "", true);
+            return true;
+        }
+    }
+
+    private void SetApiWindowDelay(int seconds)
+    {
+        lock (ApiWindowLock)
+            Settings.Set(ProviderKey + ".diagnostics.nextApiCallAt", DateTime.UtcNow.AddSeconds(Math.Max(21, seconds)).ToString("o"), true);
     }
 
     private int PollSeconds()
     {
         int seconds;
-        if (!int.TryParse(Settings.Get(ProviderKey + ".pollSeconds", "20"), NumberStyles.Integer, CultureInfo.InvariantCulture, out seconds))
-            seconds = 20;
-        if (seconds < 10)
-            seconds = 10;
+        if (!int.TryParse(Settings.Get(ProviderKey + ".pollSeconds", "25"), NumberStyles.Integer, CultureInfo.InvariantCulture, out seconds))
+            seconds = 25;
+        if (seconds < 25)
+            seconds = 25;
+        if (seconds > 300)
+            seconds = 300;
         return seconds;
     }
 
-    private HashSet<string> LoadSeenIds()
+    private string CentrifugoUrl()
     {
-        var result = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        string raw = Settings.Get(ProviderKey + ".seenDonationIds", "");
-        if (string.IsNullOrWhiteSpace(raw))
-            return result;
-        foreach (string part in raw.Split(new[] { '|' }, StringSplitOptions.RemoveEmptyEntries))
-            result.Add(part);
-        return result;
+        string custom = Settings.Get(ProviderKey + ".socketUrl", "").Trim();
+        if (!string.IsNullOrEmpty(custom))
+            return custom;
+
+        string host = ApiBase().ToLowerInvariant();
+        if (host.IndexOf("donatepay.eu", StringComparison.OrdinalIgnoreCase) >= 0)
+            return "wss://centrifugo.donatepay.eu/connection/websocket";
+        if (host.IndexOf("donatepay.ru", StringComparison.OrdinalIgnoreCase) >= 0)
+            return "wss://centrifugo.donatepay.ru/connection/websocket";
+        return "";
     }
 
-    private void SaveSeenIds(HashSet<string> seenIds)
+    private string RequestSocketToken(string apiKey, string channel, string client)
     {
-        var items = new List<string>();
-        foreach (string id in seenIds)
-            items.Add(id);
-        items.Sort(StringComparer.OrdinalIgnoreCase);
-        if (items.Count > 300)
-            items = items.GetRange(items.Count - 300, 300);
-        Settings.Set(ProviderKey + ".seenDonationIds", string.Join("|", items.ToArray()), true);
+        DonConnectNetwork.Configure();
+        var payload = new JObject();
+        payload["access_token"] = apiKey;
+        if (!string.IsNullOrEmpty(channel))
+        {
+            payload["channels"] = new JArray(channel);
+            if (!string.IsNullOrEmpty(client))
+                payload["client"] = client;
+        }
+
+        var request = (HttpWebRequest)WebRequest.Create(ApiBase() + "/api/v2/socket/token");
+        request.Method = "POST";
+        DonConnectNetwork.ApplyJsonDefaults(request, 15000);
+        request.ContentType = "application/json";
+        byte[] body = Encoding.UTF8.GetBytes(payload.ToString(Formatting.None));
+        request.ContentLength = body.Length;
+
+        try
+        {
+            using (var requestStream = request.GetRequestStream())
+                requestStream.Write(body, 0, body.Length);
+
+            using (var response = (HttpWebResponse)request.GetResponse())
+            using (var reader = new StreamReader(response.GetResponseStream(), Encoding.UTF8))
+            {
+                JObject json = JObject.Parse(reader.ReadToEnd());
+                if (!string.IsNullOrEmpty(channel))
+                {
+                    JToken channels = json["channels"];
+                    if (channels == null || !channels.HasValues || channels[0] == null)
+                        throw new Exception("DonatePay: не выдан токен подписки Centrifugo.");
+                    string subToken = SafeString(channels[0]["token"]);
+                    if (string.IsNullOrWhiteSpace(subToken))
+                        throw new Exception("DonatePay: пустой токен подписки Centrifugo.");
+                    return subToken;
+                }
+
+                string connToken = SafeString(json["token"]);
+                if (string.IsNullOrWhiteSpace(connToken))
+                    throw new Exception("DonatePay: не выдан токен подключения Centrifugo.");
+                return connToken;
+            }
+        }
+        catch (WebException ex)
+        {
+            string detail = ReadErrorBody(ex);
+            if (!string.IsNullOrEmpty(detail) && detail.IndexOf("Incorrect token", StringComparison.OrdinalIgnoreCase) >= 0)
+                throw new Exception("DonatePay: Incorrect token — API key не принят сервисом.");
+            throw new Exception("DonatePay socket token: " + (string.IsNullOrEmpty(detail) ? ex.Message : detail));
+        }
     }
 
-    private string BuildSeenId(UnifiedDonationEvent donation)
+    private static string ReadErrorBody(WebException ex)
     {
-        if (!string.IsNullOrWhiteSpace(donation.DonationId))
-            return donation.DonationId.Trim();
-        return (donation.UserName ?? "Anonymous") + "_"
-            + donation.Amount.ToString(CultureInfo.InvariantCulture) + "_"
-            + (donation.Currency ?? "") + "_"
-            + donation.Timestamp.ToUniversalTime().ToString("o");
+        try
+        {
+            if (ex == null || ex.Response == null)
+                return "";
+            using (var reader = new StreamReader(ex.Response.GetResponseStream(), Encoding.UTF8))
+            {
+                string text = reader.ReadToEnd() ?? "";
+                text = text.Trim();
+                return text.Length > 240 ? text.Substring(0, 240) : text;
+            }
+        }
+        catch
+        {
+            return "";
+        }
+    }
+
+    private static void ThrowIfCentrifugoError(JObject root, string stage)
+    {
+        JToken error = root == null ? null : root["error"];
+        if (error == null || error.Type != JTokenType.Object)
+            return;
+
+        int code = SafeInt(error["code"]);
+        string message = SafeString(error["message"]);
+        if (code == 0 && string.IsNullOrEmpty(message))
+            return;
+        throw new Exception("DonatePay Centrifugo (" + stage + "): " + (string.IsNullOrEmpty(message) ? "code " + code.ToString(CultureInfo.InvariantCulture) : message));
     }
 
     private List<UnifiedDonationEvent> FetchDonations(string apiKey, string afterId)
     {
         bool initialFetch = string.IsNullOrWhiteSpace(afterId);
         string url = ApiBase() + "/api/v1/transactions?access_token=" + Uri.EscapeDataString(apiKey)
-            + "&limit=25&order=" + (initialFetch ? "DESC" : "ASC");
+            + "&type=donation&limit=25&order=" + (initialFetch ? "DESC" : "ASC");
 
         if (!initialFetch)
             url += "&after=" + Uri.EscapeDataString(afterId);
 
-        string raw = HttpGetJson(url);
+        string raw;
+        try
+        {
+            raw = HttpGetJson(url);
+        }
+        catch (WebException ex)
+        {
+            var response = ex == null ? null : ex.Response as HttpWebResponse;
+            if (response != null && (int)response.StatusCode == 429)
+            {
+                int waitSeconds = 25;
+                string retryHeader = response.Headers["Retry-After"];
+                int retrySeconds;
+                if (int.TryParse(retryHeader, NumberStyles.Integer, CultureInfo.InvariantCulture, out retrySeconds) && retrySeconds > 0)
+                    waitSeconds = Math.Min(300, Math.Max(21, retrySeconds + 2));
+                else
+                {
+                    DateTime retryDate;
+                    if (DateTime.TryParse(retryHeader, CultureInfo.InvariantCulture,
+                        DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal, out retryDate))
+                    {
+                        int delta = (int)Math.Ceiling((retryDate - DateTime.UtcNow).TotalSeconds);
+                        if (delta > 0)
+                            waitSeconds = Math.Min(300, Math.Max(21, delta + 2));
+                    }
+                }
+                SetApiWindowDelay(waitSeconds);
+                throw new Exception("DonatePay: слишком много запросов (429), пауза " + waitSeconds + " с.");
+            }
+            throw;
+        }
+
+        if (raw != null && raw.TrimStart().StartsWith("<", StringComparison.Ordinal))
+        {
+            SetApiWindowDelay(25);
+            throw new Exception("DonatePay: сервер ответил HTML-страницей ограничения частоты, пауза 25 с.");
+        }
+
         JToken root = JToken.Parse(raw);
         Settings.Set(ProviderKey + ".diagnostics.root", DescribeRoot(root), true);
         Settings.Set(ProviderKey + ".diagnostics.apiStatus", SafeString(root["status"]), true);
@@ -5322,6 +5781,180 @@ public class DonatePayProvider : IDonationProvider
         return Settings.Get(ProviderKey + ".apiHost", DefaultApiHost).Trim().TrimEnd('/');
     }
 
+    private HashSet<string> LoadSeenIds()
+    {
+        var result = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        string raw = Settings.Get(ProviderKey + ".seenDonationIds", "");
+        if (string.IsNullOrWhiteSpace(raw))
+            return result;
+        foreach (string part in raw.Split(new[] { '|' }, StringSplitOptions.RemoveEmptyEntries))
+            result.Add(part);
+        return result;
+    }
+
+    private void SaveSeenIds(HashSet<string> seenIds)
+    {
+        var items = new List<string>();
+        foreach (string id in seenIds)
+            items.Add(id);
+        items.Sort(StringComparer.OrdinalIgnoreCase);
+        if (items.Count > 300)
+            items = items.GetRange(items.Count - 300, 300);
+        Settings.Set(ProviderKey + ".seenDonationIds", string.Join("|", items.ToArray()), true);
+    }
+
+    private string BuildSeenId(UnifiedDonationEvent donation)
+    {
+        if (!string.IsNullOrWhiteSpace(donation.DonationId))
+            return donation.DonationId.Trim();
+        return (donation.UserName ?? "Anonymous") + "_"
+            + donation.Amount.ToString(CultureInfo.InvariantCulture) + "_"
+            + (donation.Currency ?? "") + "_"
+            + donation.Timestamp.ToUniversalTime().ToString("o");
+    }
+
+    private void CloseSocket()
+    {
+        try
+        {
+            if (Socket != null)
+            {
+                Socket.Abort();
+                Socket.Dispose();
+                Socket = null;
+            }
+        }
+        catch { }
+    }
+
+    private static bool IsInvalidTokenMessage(string message)
+    {
+        return !string.IsNullOrEmpty(message)
+            && message.IndexOf("Incorrect token", StringComparison.OrdinalIgnoreCase) >= 0;
+    }
+
+    private static async Task DelaySafe(int milliseconds, CancellationToken token)
+    {
+        try
+        {
+            await Task.Delay(milliseconds, token);
+        }
+        catch (TaskCanceledException)
+        {
+        }
+    }
+
+    private static JObject ParseObject(string raw, string stage)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+            throw new Exception("DonatePay Centrifugo: пустой ответ на этапе " + stage + ".");
+        try
+        {
+            return JObject.Parse(raw);
+        }
+        catch (Exception ex)
+        {
+            throw new Exception("DonatePay Centrifugo: некорректный JSON на этапе " + stage + ". " + ex.Message);
+        }
+    }
+
+    private static string JsonEscape(string value)
+    {
+        if (string.IsNullOrEmpty(value))
+            return "";
+
+        var sb = new StringBuilder(value.Length + 8);
+        foreach (char ch in value)
+        {
+            switch (ch)
+            {
+                case '\\': sb.Append("\\\\"); break;
+                case '"': sb.Append("\\\""); break;
+                case '\n': sb.Append("\\n"); break;
+                case '\r': sb.Append("\\r"); break;
+                case '\t': sb.Append("\\t"); break;
+                default:
+                    if (ch < 32)
+                        sb.Append("\\u").Append(((int)ch).ToString("x4", CultureInfo.InvariantCulture));
+                    else
+                        sb.Append(ch);
+                    break;
+            }
+        }
+        return sb.ToString();
+    }
+
+    private static string JwtClaim(string jwt, string claim)
+    {
+        try
+        {
+            if (string.IsNullOrWhiteSpace(jwt))
+                return "";
+            string[] parts = jwt.Split('.');
+            if (parts.Length < 2)
+                return "";
+
+            string payload = parts[1].Replace('-', '+').Replace('_', '/');
+            switch (payload.Length % 4)
+            {
+                case 2: payload += "=="; break;
+                case 3: payload += "="; break;
+            }
+
+            string json = Encoding.UTF8.GetString(Convert.FromBase64String(payload));
+            JToken value = JToken.Parse(json)[claim];
+            return value == null ? "" : value.ToString();
+        }
+        catch
+        {
+            return "";
+        }
+    }
+
+    private static int SafeInt(JToken token)
+    {
+        int value;
+        return int.TryParse(SafeString(token), NumberStyles.Integer, CultureInfo.InvariantCulture, out value) ? value : 0;
+    }
+
+    private static string HttpGetJson(string url)
+    {
+        DonConnectNetwork.Configure();
+        var request = (HttpWebRequest)WebRequest.Create(url);
+        request.Method = "GET";
+        DonConnectNetwork.ApplyJsonDefaults(request, 15000);
+
+        using (var response = (HttpWebResponse)request.GetResponse())
+        using (var stream = response.GetResponseStream())
+        using (var reader = new StreamReader(stream, Encoding.UTF8))
+            return reader.ReadToEnd();
+    }
+
+    private static string SafeString(JToken token)
+    {
+        return token == null ? "" : token.ToString();
+    }
+
+    private static decimal SafeDecimal(string value)
+    {
+        decimal result;
+        return DonConnectNumbers.TryParseDecimal(value, out result) ? result : 0;
+    }
+
+    private static DateTime SafeDate(string value)
+    {
+        DateTime parsed;
+        return DateTime.TryParse(value, null, DateTimeStyles.RoundtripKind, out parsed) ? parsed.ToUniversalTime() : DateTime.UtcNow;
+    }
+
+    private static string FirstNonEmpty(params string[] values)
+    {
+        foreach (string value in values)
+            if (!string.IsNullOrWhiteSpace(value))
+                return value;
+        return "";
+    }
+
     private static JToken ExtractItems(JToken root)
     {
         if (root == null)
@@ -5385,7 +6018,7 @@ public class DonatePayProvider : IDonationProvider
         {
             var names = new List<string>();
             foreach (JProperty prop in root.Children<JProperty>())
-                names.Add(prop.Name + ":" + prop.Value.Type);
+                names.Add(prop.Name + ":" + prop.Type);
             return string.Join(",", names.ToArray());
         }
         if (root.Type == JTokenType.Array)
@@ -5417,43 +6050,235 @@ public class DonatePayProvider : IDonationProvider
             names.Add(prop.Name);
         return string.Join(",", names.ToArray());
     }
+}
 
-    private static string HttpGetJson(string url)
+// Минимальный клиент WebSocket (RFC 6455) поверх TcpClient + SslStream.
+// Нужен потому, что системный System.Net.WebSockets.WebSocketProtocolComponent
+// недоступен на части машин (ошибка инициализации под Wine и на Windows < 8),
+// из-за чего ClientWebSocket бросает исключение ещё до подключения.
+public class RawWebSocketClient : IDisposable
+{
+    private static readonly Random Rng = new Random();
+    private TcpClient Tcp;
+    private Stream Stream;
+    private readonly object WriteLock = new object();
+    private bool Closed;
+
+    public void Connect(string url, int timeoutMs)
     {
+        var uri = new Uri(url);
+        if (!uri.Scheme.Equals("wss", StringComparison.OrdinalIgnoreCase))
+            throw new Exception("RawWebSocket: поддерживаются только wss:// адреса.");
+
         DonConnectNetwork.Configure();
-        var request = (HttpWebRequest)WebRequest.Create(url);
-        request.Method = "GET";
-        DonConnectNetwork.ApplyJsonDefaults(request, 15000);
+        Tcp = new TcpClient();
+        if (!Tcp.ConnectAsync(uri.Host, uri.Port > 0 ? uri.Port : 443).Wait(timeoutMs))
+        {
+            Tcp.Close();
+            throw new TimeoutException("RawWebSocket: таймаут TCP-подключения к " + uri.Host + ".");
+        }
 
-        using (var response = (HttpWebResponse)request.GetResponse())
-        using (var stream = response.GetResponseStream())
-        using (var reader = new StreamReader(stream, Encoding.UTF8))
-            return reader.ReadToEnd();
+        System.Net.Security.SslStream ssl;
+        try
+        {
+            ssl = new System.Net.Security.SslStream(Tcp.GetStream(), false);
+            ssl.AuthenticateAsClient(uri.Host);
+        }
+        catch (Exception)
+        {
+            ssl = new System.Net.Security.SslStream(Tcp.GetStream(), false,
+                delegate(object sender, System.Security.Cryptography.X509Certificates.X509Certificate certificate,
+                    System.Security.Cryptography.X509Certificates.X509Chain chain,
+                    System.Net.Security.SslPolicyErrors errors) { return true; });
+            ssl.AuthenticateAsClient(uri.Host);
+        }
+        Stream = ssl;
+
+        byte[] keyBytes = new byte[16];
+        lock (Rng) Rng.NextBytes(keyBytes);
+        string path = string.IsNullOrEmpty(uri.PathAndQuery) ? "/" : uri.PathAndQuery;
+        string request = "GET " + path + " HTTP/1.1\r\n"
+            + "Host: " + uri.Host + "\r\n"
+            + "Upgrade: websocket\r\n"
+            + "Connection: Upgrade\r\n"
+            + "Sec-WebSocket-Key: " + Convert.ToBase64String(keyBytes) + "\r\n"
+            + "Sec-WebSocket-Version: 13\r\n\r\n";
+        byte[] requestBytes = Encoding.ASCII.GetBytes(request);
+        Stream.Write(requestBytes, 0, requestBytes.Length);
+        Stream.Flush();
+
+        var header = new MemoryStream();
+        int matched = 0;
+        var one = new byte[1];
+        while (true)
+        {
+            int read = Stream.Read(one, 0, 1);
+            if (read <= 0)
+                throw new Exception("RawWebSocket: сервер закрыл соединение на рукопожатии.");
+            header.WriteByte(one[0]);
+            char expected = (matched == 0 || matched == 2) ? '\r' : '\n';
+            if ((char)one[0] == expected) matched++;
+            else matched = 0;
+            if (matched == 4)
+                break;
+            if (header.Length > 65536)
+                throw new Exception("RawWebSocket: слишком длинный отклик рукопожатия.");
+        }
+
+        string headers = Encoding.ASCII.GetString(header.ToArray());
+        string statusLine = headers.Split('\n')[0].Trim();
+        if (statusLine.IndexOf(" 101", StringComparison.Ordinal) < 0)
+            throw new Exception("RawWebSocket: сервер не принял WebSocket: " + statusLine);
     }
 
-    private static string SafeString(JToken token)
+    public void SendText(string text)
     {
-        return token == null ? "" : token.ToString();
+        SendFrame(1, Encoding.UTF8.GetBytes(text ?? ""));
     }
 
-    private static decimal SafeDecimal(string value)
+    private void SendFrame(byte opcode, byte[] payload)
     {
-        decimal result;
-        return DonConnectNumbers.TryParseDecimal(value, out result) ? result : 0;
+        Stream stream = Stream;
+        if (stream == null || Closed)
+            throw new IOException("RawWebSocket: соединение закрыто.");
+
+        byte[] mask = new byte[4];
+        lock (Rng) Rng.NextBytes(mask);
+
+        var head = new MemoryStream(16);
+        head.WriteByte((byte)(0x80 | opcode));
+        int length = payload.Length;
+        if (length < 126)
+        {
+            head.WriteByte((byte)(0x80 | length));
+        }
+        else if (length <= 65535)
+        {
+            head.WriteByte((byte)(0x80 | 126));
+            head.WriteByte((byte)((length >> 8) & 0xFF));
+            head.WriteByte((byte)(length & 0xFF));
+        }
+        else
+        {
+            head.WriteByte((byte)(0x80 | 127));
+            for (int shift = 56; shift >= 0; shift -= 8)
+                head.WriteByte((byte)(((long)length >> shift) & 0xFF));
+        }
+        head.Write(mask, 0, 4);
+
+        byte[] masked = new byte[length];
+        for (int i = 0; i < length; i++)
+            masked[i] = (byte)(payload[i] ^ mask[i & 3]);
+
+        byte[] headBytes = head.ToArray();
+        lock (WriteLock)
+        {
+            stream.Write(headBytes, 0, headBytes.Length);
+            if (length > 0)
+                stream.Write(masked, 0, length);
+            stream.Flush();
+        }
     }
 
-    private static DateTime SafeDate(string value)
+    private void ReadExactly(byte[] buffer, int offset, int count)
     {
-        DateTime parsed;
-        return DateTime.TryParse(value, null, DateTimeStyles.RoundtripKind, out parsed) ? parsed.ToUniversalTime() : DateTime.UtcNow;
+        Stream stream = Stream;
+        if (stream == null)
+            throw new IOException("RawWebSocket: соединение закрыто.");
+        int total = 0;
+        while (total < count)
+        {
+            int read = stream.Read(buffer, offset + total, count - total);
+            if (read <= 0)
+                throw new EndOfStreamException();
+            total += read;
+        }
     }
 
-    private static string FirstNonEmpty(params string[] values)
+    // null означает корректное закрытие соединения сервером.
+    public string ReceiveText()
     {
-        foreach (string value in values)
-            if (!string.IsNullOrWhiteSpace(value))
-                return value;
-        return "";
+        var message = new MemoryStream();
+        bool messageOpen = false;
+        while (true)
+        {
+            byte[] header = new byte[2];
+            ReadExactly(header, 0, 2);
+            bool fin = (header[0] & 0x80) != 0;
+            byte opcode = (byte)(header[0] & 0x0F);
+            bool masked = (header[1] & 0x80) != 0;
+            long length = header[1] & 0x7F;
+
+            if (length == 126)
+            {
+                byte[] extended = new byte[2];
+                ReadExactly(extended, 0, 2);
+                length = ((long)extended[0] << 8) | extended[1];
+            }
+            else if (length == 127)
+            {
+                byte[] extended = new byte[8];
+                ReadExactly(extended, 0, 8);
+                length = 0;
+                for (int i = 0; i < 8; i++)
+                    length = (length << 8) | extended[i];
+            }
+
+            if (length > 10L * 1024L * 1024L)
+                throw new Exception("RawWebSocket: кадр слишком большой (" + length + " байт).");
+
+            byte[] maskKey = null;
+            if (masked)
+            {
+                maskKey = new byte[4];
+                ReadExactly(maskKey, 0, 4);
+            }
+
+            byte[] payload = new byte[length];
+            if (length > 0)
+                ReadExactly(payload, 0, payload.Length);
+            if (maskKey != null)
+                for (int i = 0; i < payload.Length; i++)
+                    payload[i] = (byte)(payload[i] ^ maskKey[i & 3]);
+
+            if (opcode == 8)
+            {
+                Closed = true;
+                return null;
+            }
+            if (opcode == 9)
+            {
+                try { SendFrame(10, payload); } catch { }
+                continue;
+            }
+            if (opcode == 10)
+                continue;
+
+            message.Write(payload, 0, payload.Length);
+            messageOpen = true;
+            if (fin)
+                break;
+        }
+
+        if (!messageOpen || message.Length == 0)
+            return "";
+        return Encoding.UTF8.GetString(message.ToArray());
+    }
+
+    public void Abort()
+    {
+        Closed = true;
+        try { if (Stream != null) Stream.Close(); } catch { }
+        try { if (Tcp != null) Tcp.Close(); } catch { }
+    }
+
+    public void Dispose()
+    {
+        Abort();
+        try { if (Stream != null) Stream.Dispose(); } catch { }
+        try { if (Tcp != null) Tcp.Close(); } catch { }
+        Stream = null;
+        Tcp = null;
     }
 }
 
@@ -8592,7 +9417,7 @@ public class DonConnectWidgetServer
                 case "streamlabs": fields = new[] { "enabled", "token", "accessToken", "refreshToken", "expiresAtUtc", "clientId", "clientSecret", "lastDonationId" }; break;
                 case "streamelements": fields = new[] { "enabled", "accountId", "jwtToken" }; break;
                 case "donatepayru":
-                case "donatepayeu": fields = new[] { "enabled", "apiKey", "lastTransactionId", "seenDonationIds", "enabledAt" }; break;
+                case "donatepayeu": fields = new[] { "enabled", "apiKey", "lastTransactionId", "seenDonationIds", "enabledAt", "userId" }; break;
                 case "donatex": fields = new[] { "enabled", "accessToken" }; break;
                 case "oda": fields = new[] { "enabled", "accessToken", "refreshToken", "expiresAtUtc", "lastTimestamp", "seenDonationIds", "enabledAt" }; break;
                 case "donatestream": fields = new[] { "enabled", "token", "endpoint" }; break;
@@ -8603,7 +9428,7 @@ public class DonConnectWidgetServer
 
             foreach (string field in fields)
                 BridgeSettings.Set(provider + "." + field, "", true);
-            foreach (string field in new[] { "connection", "lastError", "lastSuccessAt", "lastAttemptAt", "nextRetryAt", "polling" })
+            foreach (string field in new[] { "connection", "lastError", "lastSuccessAt", "lastAttemptAt", "nextRetryAt", "polling", "lastApiCallAt", "nextApiCallAt" })
                 BridgeSettings.Set(provider + ".diagnostics." + field, "", true);
 
             WriteJson(stream, ProviderSettingsForClient());

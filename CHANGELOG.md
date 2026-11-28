@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.13.0-beta.3.22 - DonatePay over Centrifugo
+
+- DonatePay RU donations now arrive over the official Centrifugo WebSocket (`wss://centrifugo.donatepay.ru`), delivering instantly and bypassing the REST "1 request per 20 seconds" limit that previously caused `429 Too Many Requests` disconnects.
+- The WebSocket transport is implemented in managed code and does not depend on the system `WebSocketProtocolComponent`, so it also works on Wine and on Windows systems affected by the system WebSocket error.
+- Connection and subscription tokens are requested via `POST /api/v2/socket/token`, the channel is `$public:<user id>`, the user id is taken from the JWT claim, and sessions are refreshed before the 6-hour expiry.
+- The REST fallback (`/api/v1/transactions`) only activates while Centrifugo is unreachable and now honors `Retry-After`; every `/api/v1` call goes through one shared 21-second window that survives provider restarts.
+- DonatePay rate-limit replies rendered as HTML pages are no longer misreported as invalid API keys.
+- The minimum DonatePay REST polling interval was raised from 10 to 25 seconds, the default is now 25 seconds, and the immediate REST request on every provider save was removed.
+- Provider diagnostics now show the active transport (`centrifugo` or `rest-polling`) and the subscribed channel.
+
 ## 0.13.0-beta.3.21 - local DonationAlerts hotfix
 
 - Replaced DonationAlerts `ClientWebSocket` event delivery with the official `/api/v1/alerts/donations` REST endpoint, avoiding `System.Net.WebSockets.WebSocketProtocolComponent` initialization failures on affected Windows systems.

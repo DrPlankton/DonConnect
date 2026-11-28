@@ -2,6 +2,16 @@
 
 Подробный патчноут Beta 3: [PATCH_NOTES_RU.md](PATCH_NOTES_RU.md)
 
+## 0.13.0-beta.3.22 - DonatePay через Centrifugo
+
+- Получение донатов DonatePay RU переведено на официальный Centrifugo WebSocket (`wss://centrifugo.donatepay.ru`): донаты приходят мгновенно и без лимита REST-API «1 запрос в 20 секунд», который раньше вызывал ошибку `429 Too Many Requests`.
+- Используется собственный WebSocket-транспорт, не зависящий от системного `WebSocketProtocolComponent`: площадку починят и пользователи с ошибкой Windows WebSocket, и Linux/Wine.
+- Токены подключения и подписки запрашиваются через `POST /api/v2/socket/token`, канал — `$public:<user id>`, пользователь определяется из JWT-токена; сессия автоматически обновляется до истечения срока (6 часов).
+- Резервный REST-режим (`/api/v1/transactions`) включается только при недоступности Centrifugo и уважает заголовок `Retry-After`; все запросы к `/api/v1` теперь идут через единое окно не чаще одного запроса в 21 секунду, окно переживает перезапуск DonConnect.
+- Ответ DonatePay HTML-страницей ограничения частоты больше не считается ошибкой ключа.
+- Минимальный интервал REST-опроса DonatePay поднят с 10 до 25 секунд, базовый — до 25 секунд; мгновенный REST-запрос при каждом сохранении настроек площадок убран.
+- Диагностика площадки показывает активный транспорт (`centrifugo` или `rest-polling`) и имя канала.
+
 ## 0.13.0-beta.3.21 - локальный DonationAlerts hotfix
 
 - Получение донатов DonationAlerts переведено с системного `ClientWebSocket` на официальный REST endpoint `/api/v1/alerts/donations`. Это устраняет ошибку инициализации `System.Net.WebSockets.WebSocketProtocolComponent` на части компьютеров тестеров.
