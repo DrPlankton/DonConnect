@@ -17,7 +17,7 @@ public class CPHInline
 {
     private static DonationBridgeRuntime Runtime;
     private static readonly object GlobalDedupeLock = new object();
-    private const string CurrentVersion = "0.13.0-beta.3.22";
+    private const string CurrentVersion = "0.13.0-beta.3.23";
     private const string UpdateFeedUrl = "https://raw.githubusercontent.com/DrPlankton/DonConnect/main/version.json";
 
     public void Init()
@@ -229,6 +229,26 @@ public class CPHInline
         Runtime.Settings.Set(providerKey + ".enabledAt", DateTime.UtcNow.ToString("o"), true);
         Runtime.Settings.Set(providerKey + ".enabled", "true", true);
         Runtime.Logger.Info(displayName + " API key сохранен. Host=" + FirstNonEmpty(apiHost, "https://donatepay.ru").Trim().TrimEnd('/'));
+        Runtime.Start();
+        return true;
+    }
+
+    public bool SetupTrula()
+    {
+        EnsureRuntime();
+        string token = FirstNonEmpty(ReadArg("trulaToken"), ReadArg("trulaSecretToken"));
+        if (string.IsNullOrWhiteSpace(token))
+        {
+            Runtime.Logger.Warn("Trula: укажите trulaToken.");
+            return false;
+        }
+
+        Runtime.Settings.Set("trula.token", token.Trim(), true);
+        Runtime.Settings.Set("trula.apiHost", "https://trula.io", true);
+        Runtime.Settings.Set("trula.pollSeconds", FirstNonEmpty(ReadArg("trulaPollSeconds"), "25").Trim(), true);
+        Runtime.Settings.Set("trula.enabledAt", DateTime.UtcNow.ToString("o"), true);
+        Runtime.Settings.Set("trula.enabled", "true", true);
+        Runtime.Logger.Info("Trula: секретный токен сохранен.");
         Runtime.Start();
         return true;
     }
@@ -1045,7 +1065,8 @@ public class CPHInline
                 "donatestream",
                 "destream",
                 "donatex",
-                "oda"
+                "oda",
+                "trula"
             };
 
             foreach (string key in providerKeys)
@@ -1084,6 +1105,7 @@ public class CPHInline
                 AddProvider(new DeStreamProvider(Settings, Logger));
                 AddProvider(new DonateXProvider(Settings, Logger));
                 AddProvider(new OdaProvider(Settings, Logger));
+                AddProvider(new TrulaProvider(Settings, Logger));
                 WarnAboutProviderConflicts();
 
                 foreach (var provider in Providers)
@@ -1514,6 +1536,7 @@ public class CPHInline
             RegisterTrigger("deStream donation", "donconnect.donation.destream", "DonConnect", "Donations");
             RegisterTrigger("DonateX.gg donation", "donconnect.donation.donatex", "DonConnect", "Donations");
             RegisterTrigger("ODA donation", "donconnect.donation.oda", "DonConnect", "Donations");
+            RegisterTrigger("Trula donation", "donconnect.donation.trula", "DonConnect", "Donations");
         }
 
         private void RegisterTrigger(string triggerName, string eventName, params string[] categories)
@@ -1589,6 +1612,9 @@ public class CPHInline
                 + ", apiBase=" + Settings.Get("oda.apiBase", "https://api.oda.digital")));
             lines.Add(StatusLine("Generic API", Settings.GetBool("generic.enabled", false),
                 "endpoint=" + SavedMissing(Settings.Get("generic.endpoint", ""))));
+            lines.Add(StatusLine("Trula", Settings.GetBool("trula.enabled", false),
+                "token=" + SavedMissing(Settings.Get("trula.token", ""))
+                + ", apiBase=" + Settings.Get("trula.apiHost", "https://trula.io")));
             lines.Add(StatusLine("Credits", Settings.GetBool("STREAMERBOT_CREDITS_ENABLED", false),
                 "section=" + Settings.Get("STREAMERBOT_CREDITS_SECTION", "\u0414\u043e\u043d\u0430\u0442\u044b")
                 + ", fields=" + Settings.Get("STREAMERBOT_CREDITS_FIELDS", "name,amount")));
@@ -1611,6 +1637,7 @@ public class CPHInline
             AddProviderHealth(lines, ref enabledCount, "deStream", "destream", "clientId", "accessToken");
             AddProviderHealth(lines, ref enabledCount, "DonateX.gg", "donatex", "accessToken");
             AddProviderHealth(lines, ref enabledCount, "ODA", "oda", "accessToken");
+            AddProviderHealth(lines, ref enabledCount, "Trula", "trula", "token");
             AddProviderHealth(lines, ref enabledCount, "Generic API", "generic", "endpoint");
 
             if (enabledCount == 0)
@@ -2513,6 +2540,7 @@ public class CPHInline
             AddEnabledService(services, "Donate.Stream", "donatestream.enabled");
             AddEnabledService(services, "deStream", "destream.enabled");
             AddEnabledService(services, "ODA", "oda.enabled");
+            AddEnabledService(services, "Trula", "trula.enabled");
             AddEnabledService(services, "Generic API", "generic.enabled");
             return services;
         }
@@ -2810,6 +2838,8 @@ public class CPHInline
                 return "donatex";
             if (normalized == "oda" || normalized == "opendonationassistant")
                 return "oda";
+            if (normalized == "trula" || normalized == "trulaio")
+                return "trula";
             if (normalized == "streamelements")
                 return "streamelements";
             if (normalized == "streamlabs")
@@ -3260,6 +3290,11 @@ public class CPHInline
                 yield return "donconnect.donation.oda";
                 yield break;
             }
+            if (normalized == "trula")
+            {
+                yield return "donconnect.donation.trula";
+                yield break;
+            }
         }
 
         private void AddProvider(IDonationProvider provider)
@@ -3426,7 +3461,7 @@ public static class DonConnectNetwork
         Configure();
         int safeTimeout = Math.Max(1000, timeoutMs);
         request.Accept = "application/json";
-        request.UserAgent = "DonConnect/0.13.0-beta.3.22";
+        request.UserAgent = "DonConnect/0.13.0-beta.3.23";
         request.Timeout = safeTimeout;
         request.ReadWriteTimeout = safeTimeout;
         request.KeepAlive = false;
@@ -6131,6 +6166,11 @@ public class RawWebSocketClient : IDisposable
             throw new Exception("RawWebSocket: сервер не принял WebSocket: " + statusLine);
     }
 
+    public void SendPing()
+    {
+        SendFrame(9, new byte[0]);
+    }
+
     public void SendText(string text)
     {
         SendFrame(1, Encoding.UTF8.GetBytes(text ?? ""));
@@ -6279,6 +6319,546 @@ public class RawWebSocketClient : IDisposable
         try { if (Tcp != null) Tcp.Close(); } catch { }
         Stream = null;
         Tcp = null;
+    }
+}
+
+// Trula.io: основной транспорт — публичный WebSocket wss://trula.io/ws/api,
+// кадры вида {"type":"event","payload":{...}}. Резерв — REST /api/v1/public/events.
+// Права токена: events:read. Документация: https://trula.io/docs.
+public class TrulaProvider : IDonationProvider
+{
+    private const string ProviderKey = "trula";
+    private const string ProviderDisplayName = "Trula";
+    private const string DefaultApiHost = "https://trula.io";
+    private readonly BridgeSettings Settings;
+    private readonly BridgeLogger Logger;
+    private CancellationTokenSource Cancellation;
+    private RawWebSocketClient Socket;
+    private readonly object SeenLock = new object();
+    private readonly HashSet<string> SeenIds = new HashSet<string>();
+    private bool baselineDone;
+
+    public string ProviderName { get { return ProviderDisplayName; } }
+    public event Action<UnifiedDonationEvent> DonationReceived;
+
+    public TrulaProvider(BridgeSettings settings, BridgeLogger logger)
+    {
+        Settings = settings;
+        Logger = logger;
+    }
+
+    public Task ConnectAsync()
+    {
+        if (!Settings.GetBool(ProviderKey + ".enabled", false))
+            return Task.FromResult(0);
+
+        string token = Settings.Get(ProviderKey + ".token", "");
+        if (string.IsNullOrWhiteSpace(token))
+        {
+            Logger.Warn("Trula включен, но секретный токен не задан.");
+            ProviderDiagnostics.Missing(Settings, ProviderKey, "missing token");
+            return Task.FromResult(0);
+        }
+
+        Cancellation = new CancellationTokenSource();
+        CancellationToken loopToken = Cancellation.Token;
+        ProviderDiagnostics.Started(Settings, ProviderKey);
+        Task.Run(() => RunLoop(token.Trim(), loopToken));
+        Logger.Info("Trula: наблюдение донатов запущено.");
+        return Task.FromResult(0);
+    }
+
+    public Task DisconnectAsync()
+    {
+        try
+        {
+            if (Cancellation != null)
+                Cancellation.Cancel();
+            CloseSocket();
+        }
+        catch { }
+
+        ProviderDiagnostics.Stopped(Settings, ProviderKey);
+        return Task.FromResult(0);
+    }
+
+    public Task<bool> ValidateCredentialsAsync()
+    {
+        string token = Settings.Get(ProviderKey + ".token", "");
+        if (string.IsNullOrWhiteSpace(token))
+            return Task.FromResult(false);
+
+        try
+        {
+            FetchEvents(token.Trim(), 1);
+            Logger.Info("Trula: секретный токен успешно проверен.");
+            return Task.FromResult(true);
+        }
+        catch (Exception ex)
+        {
+            Logger.Warn("Trula: секретный токен не прошёл проверку. " + ex.Message);
+            return Task.FromResult(false);
+        }
+    }
+
+    // Основной транспорт — WebSocket (push). REST-опрос только как резерв,
+    // чтобы не упереться в лимит частоты запросов Trula при живом сокете.
+    private async Task RunLoop(string token, CancellationToken ct)
+    {
+        int socketFailures = 0;
+        DateTime lastSocketAttemptUtc = DateTime.MinValue;
+        bool socketRetryPending = false;
+        int socketRetryDelayMs = 0;
+
+        while (!ct.IsCancellationRequested)
+        {
+            if (socketFailures < 3)
+            {
+                lastSocketAttemptUtc = DateTime.UtcNow;
+                try
+                {
+                    TimeSpan socketLifetime = ConnectAndListen(token, ct);
+                    ProviderDiagnostics.Disconnected(Settings, ProviderKey, "trula socket closed");
+
+                    if (socketLifetime >= TimeSpan.FromSeconds(45))
+                    {
+                        socketFailures = 0;
+                        Logger.Warn("Trula: WebSocket закрыл соединение, переподключение.");
+                        await DelaySafe(3000, ct);
+                    }
+                    else
+                    {
+                        socketFailures++;
+                        Logger.Warn("Trula: WebSocket закрылся сразу после подключения ("
+                            + socketFailures + "), переподключение с паузой.");
+                        await DelaySafe(Math.Min(5000 * socketFailures, 60000), ct);
+                    }
+                    continue;
+                }
+                catch (OperationCanceledException)
+                {
+                    return;
+                }
+                catch (Exception ex)
+                {
+                    socketFailures++;
+                    ProviderDiagnostics.Disconnected(Settings, ProviderKey, ex.Message);
+                    Settings.Set(ProviderKey + ".diagnostics.lastError", ex.Message, true);
+                    Logger.Warn("Trula: WebSocket недоступен (" + socketFailures + "). " + ex.Message);
+
+                    if (IsInvalidTokenMessage(ex.Message))
+                    {
+                        Settings.Set(ProviderKey + ".diagnostics.polling", "stopped-invalid-token", true);
+                        Settings.Set(ProviderKey + ".diagnostics.nextRetryAt", "n/a", true);
+                        Logger.Warn("Trula: токен отклонён сервисом. Проверьте секретный токен в Trula -> Интеграция.");
+                        return;
+                    }
+
+                    socketRetryDelayMs = Math.Min(5000 * socketFailures, 60000);
+                    Settings.Set(ProviderKey + ".diagnostics.nextRetryAt", DateTime.UtcNow.AddMilliseconds(socketRetryDelayMs).ToString("o"), true);
+                    socketRetryPending = true;
+                }
+
+                if (socketRetryPending)
+                {
+                    await DelaySafe(socketRetryDelayMs, ct);
+                    continue;
+                }
+            }
+
+            if ((DateTime.UtcNow - lastSocketAttemptUtc) > TimeSpan.FromMinutes(5))
+                socketFailures = 0;
+
+            try
+            {
+                PollOnce(token);
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
+            catch (Exception ex)
+            {
+                ProviderDiagnostics.Disconnected(Settings, ProviderKey, ex.Message);
+                Settings.Set(ProviderKey + ".diagnostics.lastError", ex.Message, true);
+                Logger.Warn("Trula: не удалось получить события. " + ex.Message);
+            }
+
+            await DelaySafe(PollSeconds() * 1000, ct);
+        }
+    }
+
+    private TimeSpan ConnectAndListen(string token, CancellationToken ct)
+    {
+        DateTime startedUtc = DateTime.UtcNow;
+        var socket = new RawWebSocketClient();
+        Socket = socket;
+        DateTime lastFrameUtc = DateTime.UtcNow;
+        try
+        {
+            socket.Connect(SocketUrl(token), 15000);
+
+            // Сервер сразу присылает connected; дождаться его обязательно,
+            // иначе ошибка токена будет выглядеть как живое соединение.
+            string firstFrame = ReceiveOrThrow(socket, ct, "connected");
+            if (string.IsNullOrEmpty(firstFrame))
+                throw new Exception("Trula: соединение закрыто до подтверждения подключения.");
+            JObject hello = null;
+            try { hello = JObject.Parse(firstFrame); }
+            catch (Exception) { }
+            string helloType = hello == null ? "" : SafeString(hello["type"]).Trim().ToLowerInvariant();
+            if (helloType == "error")
+            {
+                JToken payload = hello["payload"];
+                string code = SafeString(payload != null ? payload["code"] : null);
+                string message = SafeString(payload != null ? payload["message"] : null);
+                throw new Exception("Trula: сервер отклонил подключение: " +
+                    (string.IsNullOrEmpty(message) ? "code " + code : message) + " (401)");
+            }
+            if (helloType != "connected")
+            {
+                HandleFrame(firstFrame);
+                throw new Exception("Trula: неожиданный первый кадр (ожидался connected): " + helloType + ".");
+            }
+            lastFrameUtc = DateTime.UtcNow;
+
+            Settings.Set(ProviderKey + ".diagnostics.transport", "websocket", true);
+            Settings.Set(ProviderKey + ".diagnostics.polling", "started", true);
+            Settings.Set(ProviderKey + ".diagnostics.lastError", "none", true);
+            Settings.Set(ProviderKey + ".diagnostics.nextRetryAt", "now", true);
+            ProviderDiagnostics.Connected(Settings, ProviderKey);
+            Logger.Info("Trula: WebSocket подключен.");
+
+            while (!ct.IsCancellationRequested)
+            {
+                if ((DateTime.UtcNow - lastFrameUtc) > TimeSpan.FromSeconds(45))
+                {
+                    try { socket.SendPing(); }
+                    catch (Exception) { break; }
+                    lastFrameUtc = DateTime.UtcNow;
+                }
+
+                string frame = ReceiveOrThrow(socket, ct, "ожидание событий");
+                if (frame == null)
+                    break;
+                if (frame.Length > 0)
+                {
+                    lastFrameUtc = DateTime.UtcNow;
+                    HandleFrame(frame);
+                }
+            }
+
+            return DateTime.UtcNow - startedUtc;
+        }
+        finally
+        {
+            CloseSocket();
+        }
+    }
+
+    private void HandleFrame(string raw)
+    {
+        foreach (string line in raw.Split(new[] { '\n' }, StringSplitOptions.RemoveEmptyEntries))
+        {
+            try
+            {
+                HandleSingleFrame(line);
+            }
+            catch (Exception ex)
+            {
+                Logger.Warn("Trula: не удалось разобрать событие WebSocket. " + ex.Message);
+            }
+        }
+    }
+
+    private void HandleSingleFrame(string line)
+    {
+        JObject frame = JObject.Parse(line);
+        string type = SafeString(frame["type"]).Trim().ToLowerInvariant();
+
+        if (type == "event")
+        {
+            JObject payload = frame["payload"] as JObject;
+            if (payload != null)
+                ForwardEvent(payload);
+            return;
+        }
+        if (type == "error")
+        {
+            JToken payload = frame["payload"];
+            string code = SafeString(payload != null ? payload["code"] : null);
+            string message = SafeString(payload != null ? payload["message"] : null);
+            string detail = string.IsNullOrEmpty(message) ? "code " + code : message;
+            Settings.Set(ProviderKey + ".diagnostics.lastError", "Trula WebSocket: " + detail, true);
+            Logger.Warn("Trula: сервер сообщил ошибку: " + detail + ".");
+            return;
+        }
+        // connected, eventUpdate/eventRepeat, pong и прочие кадры игнорируются:
+        // на алёрты влияет только свежий event, а update старого id после
+        // переподключения выглядел бы как повторный донат.
+    }
+
+    private void PollOnce(string token)
+    {
+        List<JObject> events = FetchEvents(token, 100);
+
+        Settings.Set(ProviderKey + ".diagnostics.transport", "rest-polling", true);
+        ProviderDiagnostics.PollOk(Settings, ProviderKey, events.Count);
+
+        if (events.Count == 0)
+            return;
+
+        // Trula хранит историю событий до 7 дней, поэтому первый снимок только
+        // запоминаем: иначе после рестарта old-донаты рассылались бы заново.
+        if (!baselineDone)
+        {
+            foreach (JObject item in events)
+                lock (SeenLock) SeenIds.Add("tr-" + SafeString(item["id"]));
+            baselineDone = true;
+            Logger.Debug("Trula: базовый снимок событий получен (" + events.Count + ").");
+            return;
+        }
+
+        var fresh = new List<JObject>();
+        foreach (JObject item in events)
+        {
+            if (MarkSeen("tr-" + SafeString(item["id"])))
+                fresh.Add(item);
+        }
+        if (fresh.Count == 0)
+            return;
+
+        // Порядок в выдаче Trula не гарантирован, а события в Streamer.bot
+        // должны идти хронологически.
+        fresh.Sort(delegate(JObject a, JObject b)
+        {
+            DateTime ta, tb;
+            if (!DateTime.TryParse(SafeString(a["create_dttm"]), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out ta))
+                ta = DateTime.MinValue;
+            if (!DateTime.TryParse(SafeString(b["create_dttm"]), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out tb))
+                tb = DateTime.MinValue;
+            return ta.CompareTo(tb);
+        });
+        foreach (JObject item in fresh)
+            ForwardEvent(item);
+    }
+
+    private void ForwardEvent(JObject payload)
+    {
+        string eventType = SafeString(payload["type"]).Trim().ToLowerInvariant();
+        if (eventType != "donate")
+        {
+            if (eventType == "redemption")
+                Logger.Debug("Trula: пропущено событие баллов канала " + SafeString(payload["id"]) + ".");
+            return;
+        }
+
+        string id = SafeString(payload["id"]);
+        if (string.IsNullOrEmpty(id))
+            return;
+        if (!MarkSeen("tr-" + id))
+            return;
+
+        UnifiedDonationEvent e = MapEvent(payload);
+        if (e == null)
+            return;
+
+        Settings.Set(ProviderKey + ".diagnostics.lastEventId", id, true);
+        Logger.Debug("Trula: донат " + e.Amount.ToString(CultureInfo.InvariantCulture)
+            + " " + (e.Currency ?? "") + " от " + e.UserName + ".");
+        Action<UnifiedDonationEvent> handler = DonationReceived;
+        if (handler != null)
+            handler(e);
+    }
+
+    private UnifiedDonationEvent MapEvent(JObject payload)
+    {
+        JObject initiator = payload["initiator"] as JObject;
+        string donor = initiator != null ? SafeString(initiator["display_name"]) : "";
+        bool anonymous = initiator != null && SafeString(initiator["is_anonymous"])
+            .Equals("true", StringComparison.OrdinalIgnoreCase);
+        if (string.IsNullOrWhiteSpace(donor))
+            donor = anonymous ? "Аноним" : "Donor";
+
+        string currency = "";
+        JToken currencyToken = payload["currency"];
+        if (currencyToken != null && currencyToken.Type == JTokenType.Object)
+            currency = SafeString(currencyToken["code"]);
+        else if (currencyToken != null)
+            currency = SafeString(currencyToken);
+
+        decimal amount = DonConnectNumbers.ParseDecimal(SafeString(payload["amount"]), 0m);
+
+        DateTime timestamp;
+        string created = SafeString(payload["create_dttm"]);
+        if (!DateTime.TryParse(created, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out timestamp))
+            timestamp = DateTime.UtcNow;
+        if (timestamp.Kind == DateTimeKind.Unspecified)
+            timestamp = DateTime.SpecifyKind(timestamp, DateTimeKind.Utc);
+        timestamp = timestamp.ToUniversalTime();
+
+        var e = new UnifiedDonationEvent
+        {
+            Source = ProviderDisplayName,
+            ProviderName = ProviderDisplayName,
+            EventType = "donation",
+            DonationId = SafeString(payload["id"]),
+            UserName = donor,
+            Amount = amount,
+            Currency = string.IsNullOrWhiteSpace(currency) ? "RUB" : currency,
+            Message = SafeString(payload["message"]),
+            Timestamp = timestamp,
+            IsAnonymous = anonymous,
+            RawJson = payload.ToString(Formatting.None)
+        };
+        return e;
+    }
+
+    private bool MarkSeen(string id)
+    {
+        if (string.IsNullOrEmpty(id) || id == "tr-")
+            return true;
+        lock (SeenLock)
+        {
+            if (SeenIds.Contains(id))
+                return false;
+            SeenIds.Add(id);
+            if (SeenIds.Count > 600)
+            {
+                int removed = 0;
+                var stale = new List<string>();
+                foreach (string item in SeenIds)
+                {
+                    stale.Add(item);
+                    if (++removed >= 200)
+                        break;
+                }
+                foreach (string item in stale)
+                    SeenIds.Remove(item);
+            }
+            return true;
+        }
+    }
+
+    private List<JObject> FetchEvents(string token, int limit)
+    {
+        string url = ApiBase() + "/api/v1/public/events?limit=" + limit.ToString(CultureInfo.InvariantCulture);
+        JObject root = HttpGetJson(url, token);
+
+        var result = new List<JObject>();
+        JArray items = root["events"] as JArray;
+        if (items == null)
+            return result;
+
+        foreach (JToken item in items)
+        {
+            JObject obj = item as JObject;
+            if (obj != null)
+                result.Add(obj);
+        }
+        return result;
+    }
+
+    private JObject HttpGetJson(string url, string token)
+    {
+        DonConnectNetwork.Configure();
+        var request = (HttpWebRequest)WebRequest.Create(url);
+        request.Method = "GET";
+        DonConnectNetwork.ApplyJsonDefaults(request, 15000);
+        request.Headers["token"] = token;
+
+        try
+        {
+            using (var response = (HttpWebResponse)request.GetResponse())
+            using (var reader = new StreamReader(response.GetResponseStream(), Encoding.UTF8))
+            {
+                string body = reader.ReadToEnd();
+                if (string.IsNullOrWhiteSpace(body) || body.TrimStart().StartsWith("<"))
+                    throw new Exception("Trula: сервис вернул HTML вместо JSON (лимит запросов или глушение).");
+                return JObject.Parse(body);
+            }
+        }
+        catch (WebException ex)
+        {
+            var http = ex.Response as HttpWebResponse;
+            if (http != null && (int)http.StatusCode == 401)
+                throw new Exception("Trula: 401 Unauthorized — секретный токен не принят сервисом.");
+            if (http != null && (int)http.StatusCode == 429)
+                throw new Exception("Trula: 429 — слишком частые запросы к REST API.");
+            throw;
+        }
+    }
+
+    private string ApiBase()
+    {
+        string host = Settings.Get(ProviderKey + ".apiHost", DefaultApiHost).Trim().TrimEnd('/');
+        return string.IsNullOrWhiteSpace(host) ? DefaultApiHost : host;
+    }
+
+    private string SocketUrl(string token)
+    {
+        string api = ApiBase();
+        if (api.StartsWith("http://", StringComparison.OrdinalIgnoreCase))
+            api = "ws://" + api.Substring("http://".Length);
+        else if (api.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+            api = "wss://" + api.Substring("https://".Length);
+        return api + "/ws/api?token=" + Uri.EscapeDataString(token);
+    }
+
+    private int PollSeconds()
+    {
+        int value;
+        if (!int.TryParse(Settings.Get(ProviderKey + ".pollSeconds", "25"), out value))
+            value = 25;
+        return Math.Max(15, Math.Min(value, 300));
+    }
+
+    private static bool IsInvalidTokenMessage(string message)
+    {
+        if (string.IsNullOrEmpty(message))
+            return false;
+        return message.IndexOf("401", StringComparison.Ordinal) >= 0
+            || message.IndexOf("Unauthorized", StringComparison.OrdinalIgnoreCase) >= 0
+            || message.IndexOf("authentication_error", StringComparison.OrdinalIgnoreCase) >= 0
+            || message.IndexOf("Неверный токен", StringComparison.OrdinalIgnoreCase) >= 0
+            || message.IndexOf("токен", StringComparison.OrdinalIgnoreCase) >= 0;
+    }
+
+    private static string ReceiveOrThrow(RawWebSocketClient socket, CancellationToken token, string stage)
+    {
+        try
+        {
+            return socket.ReceiveText();
+        }
+        catch (Exception ex)
+        {
+            if (token.IsCancellationRequested)
+                throw new OperationCanceledException(stage, ex);
+            if (ex is EndOfStreamException || ex is System.Net.Sockets.SocketException)
+                return null;
+            throw;
+        }
+    }
+
+    private void CloseSocket()
+    {
+        RawWebSocketClient socket = Socket;
+        Socket = null;
+        if (socket == null)
+            return;
+        try { socket.Abort(); } catch { }
+        try { socket.Dispose(); } catch { }
+    }
+
+    private static async Task DelaySafe(int ms, CancellationToken token)
+    {
+        try { await Task.Delay(ms, token).ConfigureAwait(false); }
+        catch (OperationCanceledException) { }
+    }
+
+    private static string SafeString(JToken token)
+    {
+        return token == null || token.Type == JTokenType.Null ? "" : token.ToString();
     }
 }
 
@@ -7673,7 +8253,7 @@ public class DonConnectWidgetServer
 {
     private const string Host = "127.0.0.1";
     private const int DefaultPort = 3987;
-    private const string EditorVersion = "0.13.0-beta.3.21";
+    private const string EditorVersion = "0.13.0-beta.3.23";
     private const int MaxHttpBodyBytes = 48 * 1024 * 1024;
     private const int MaxAlertMediaBytes = 32 * 1024 * 1024;
     private readonly BridgeSettings BridgeSettings;
@@ -9276,6 +9856,7 @@ public class DonConnectWidgetServer
         result["destream"] = ProviderClientState("destream", "clientId", "accessToken");
         result["donatex"] = ProviderClientState("donatex", "accessToken");
         result["oda"] = ProviderClientState("oda", "accessToken", "refreshToken");
+        result["trula"] = ProviderClientState("trula", "token");
         result["generic"] = ProviderClientState("generic", "endpoint", "token");
         result["secretsMasked"] = true;
         return result;
@@ -9308,12 +9889,14 @@ public class DonConnectWidgetServer
             SaveProviderInput(providers, "destream", "clientId", "accessToken");
             SaveProviderInput(providers, "donatex", "accessToken");
             SaveProviderInput(providers, "oda", "accessToken", "refreshToken");
+            SaveProviderInput(providers, "trula", "token");
             SaveProviderInput(providers, "generic", "endpoint", "token");
 
             BridgeSettings.Set("donatepayru.apiHost", "https://donatepay.ru", true);
             BridgeSettings.Set("donatepayeu.apiHost", "https://donatepay.eu", true);
             BridgeSettings.Set("donatex.apiBase", BridgeSettings.Get("donatex.apiBase", "https://donatex.gg/api"), true);
             BridgeSettings.Set("oda.apiBase", BridgeSettings.Get("oda.apiBase", "https://api.oda.digital"), true);
+            BridgeSettings.Set("trula.apiHost", "https://trula.io", true);
             BridgeSettings.Set("donationalerts.authMode", "own", true);
 
             WriteJson(stream, ProviderSettingsForClient());
@@ -9366,6 +9949,10 @@ public class DonConnectWidgetServer
             && string.IsNullOrWhiteSpace(ProposedProviderValue(providers, "oda", "accessToken"))
             && string.IsNullOrWhiteSpace(ProposedProviderValue(providers, "oda", "refreshToken")))
             throw new InvalidOperationException("ODA: войдите в аккаунт ODA или вставьте готовые токены.");
+
+        if (ProposedProviderEnabled(providers, "trula")
+            && string.IsNullOrWhiteSpace(ProposedProviderValue(providers, "trula", "token")))
+            throw new InvalidOperationException("Trula: вставьте секретный токен из личного кабинета Trula -> Интеграция.");
     }
 
     private bool ProposedProviderEnabled(JObject providers, string providerKey)
@@ -12426,6 +13013,7 @@ public class DonConnectWidgetServer
     <details class=""provider"" data-provider=""donatepayru""><summary><span>DonatePay RU</span><strong class=""health"" data-health></strong></summary><div class=""provider-body""><div><label class=""enable""><input type=""checkbox"" data-enabled> Подключить</label></div><div class=""fields""><div class=""health-detail"" data-health-detail></div><label>API key<input type=""password"" data-field=""apiKey"" autocomplete=""off""></label><a class=""link"" href=""https://donatepay.ru/page/api"" target=""_blank"" rel=""noreferrer"">Открыть страницу API</a><div class=""saved"" data-saved></div></div></div></details>
     <details class=""provider"" data-provider=""donatepayeu""><summary><span>DonatePay EU</span><strong class=""health"" data-health></strong></summary><div class=""provider-body""><div><label class=""enable""><input type=""checkbox"" data-enabled> Подключить</label></div><div class=""fields""><div class=""health-detail"" data-health-detail></div><label>API key<input type=""password"" data-field=""apiKey"" autocomplete=""off""></label><a class=""link"" href=""https://donatepay.ru/page/api"" target=""_blank"" rel=""noreferrer"">Открыть страницу API</a><div class=""saved"" data-saved></div></div></div></details>
     <details class=""provider"" data-provider=""oda""><summary><span>ODA</span><strong class=""health"" data-health></strong></summary><div class=""provider-body""><div><p>ODA уже агрегирует несколько донатных сервисов. Не включайте здесь те же аккаунты отдельно без проверки дублей.</p><label class=""enable""><input type=""checkbox"" data-enabled> Подключить</label><div class=""hint""><b>Безопасный вход.</b> Локальный DonConnect передаёт логин и пароль только на auth.oda.digital, не записывая их в настройки или логи.</div></div><div class=""fields""><div class=""health-detail"" data-health-detail></div><div class=""setup-steps""><section class=""setup-step""><h3>Проверьте аккаунт ODA</h3><p>Убедитесь, что вход на официальном сайте работает и нужные площадки подключены внутри ODA.</p><a class=""link"" href=""https://widgets.oda.digital"" target=""_blank"" rel=""noreferrer"">Открыть ODA</a></section><section class=""setup-step""><h3>Войдите через DonConnect</h3><label>Логин или e-mail ODA<input type=""text"" id=""odaLogin"" autocomplete=""username"" placeholder=""Логин ODA""></label><label>Пароль ODA<input type=""password"" id=""odaPassword"" autocomplete=""current-password"" placeholder=""Пароль не сохраняется""></label><button type=""button"" class=""primary"" id=""authorizeOda"">Подключить ODA</button></section></div><details class=""advanced""><summary>Ручной ввод токенов</summary><div class=""advanced-fields""><p>Используйте только если вы уже получили токены ODA другим способом.</p><label>ID/access token<input type=""password"" data-field=""accessToken"" autocomplete=""off""></label><label>Refresh token<input type=""password"" data-field=""refreshToken"" autocomplete=""off""></label><a class=""link"" href=""https://opendonationassistant.mintlify.app/auth"" target=""_blank"" rel=""noreferrer"">Документация ODA</a></div></details><div class=""saved"" data-saved></div></div></div></details>
+    <details class=""provider"" data-provider=""trula""><summary><span>Trula</span><strong class=""health"" data-health></strong></summary><div class=""provider-body""><div><p>DonConnect получает донаты через официальный WebSocket Trula — без опроса API и лимитов частоты запросов.</p><label class=""enable""><input type=""checkbox"" data-enabled> Подключить</label></div><div class=""fields""><div class=""health-detail"" data-health-detail></div><label>Секретный токен<input type=""password"" data-field=""token"" autocomplete=""off"" placeholder=""Токен из раздела Интеграция""></label><a class=""link"" href=""https://trula.io/lk/integration"" target=""_blank"" rel=""noreferrer"">Выпустить токен в Trula</a><div class=""hint"">Токену нужно только право чтения событий (events:read). Введите его в разделе «Интеграция» → «Добавить».</div><div class=""saved"" data-saved></div></div></div></details>
     <details class=""provider"" data-provider=""streamelements""><summary><span>StreamElements</span><strong class=""health"" data-health></strong></summary><div class=""provider-body""><div><label class=""enable""><input type=""checkbox"" data-enabled> Подключить</label></div><div class=""fields""><div class=""health-detail"" data-health-detail></div><label>Account ID<input type=""text"" data-field=""accountId"" autocomplete=""off""></label><label>JWT token<input type=""password"" data-field=""jwtToken"" autocomplete=""off""></label><a class=""link"" href=""https://streamelements.com/dashboard/account/channels"" target=""_blank"" rel=""noreferrer"">Аккаунт StreamElements</a><div class=""saved"" data-saved></div></div></div></details>
     <details class=""provider"" data-provider=""streamlabs""><summary><span>Streamlabs</span><strong class=""health"" data-health></strong></summary><div class=""provider-body""><div><p>DonConnect использует официальный Streamlabs API v2 с правом чтения донатов.</p><label class=""enable""><input type=""checkbox"" data-enabled> Подключить</label></div><div class=""fields""><div class=""health-detail"" data-health-detail></div><div class=""setup-steps""><section class=""setup-step""><h3>Скопируйте Redirect URL</h3><div class=""copy-value""><code id=""streamlabsRedirectUrl"">http://127.0.0.1:8598/donconnect/streamlabs/callback/</code><button type=""button"" data-copy-target=""streamlabsRedirectUrl"">Копировать URL</button></div></section><section class=""setup-step""><h3>Создайте приложение Streamlabs</h3><p>Укажите Redirect URL выше. Пока приложение не одобрено Streamlabs, добавьте свой аккаунт в whitelist приложения.</p><div class=""row""><a class=""link"" href=""https://dev.streamlabs.com/docs/register-your-application"" target=""_blank"" rel=""noreferrer"">Инструкция Streamlabs</a><a class=""link"" href=""https://streamlabs.com/dashboard#/settings/api-settings"" target=""_blank"" rel=""noreferrer"">API settings</a></div></section><section class=""setup-step""><h3>Вставьте данные приложения</h3><label>Client ID<input type=""text"" data-field=""clientId"" autocomplete=""off"" placeholder=""Client ID""></label><label>Client Secret<input type=""password"" data-field=""clientSecret"" autocomplete=""off"" placeholder=""Client Secret""></label><label>Готовый access token, если он уже есть<input type=""password"" data-field=""accessToken"" autocomplete=""off"" placeholder=""Необязательно при OAuth""></label></section><section class=""setup-step""><h3>Сохраните и авторизуйтесь</h3><button type=""button"" class=""primary"" id=""authorizeStreamlabs"">Авторизовать Streamlabs</button></section></div><div class=""saved"" data-saved></div></div></div></details>
     <details class=""provider"" data-provider=""donatestream""><summary><span>Donate.Stream</span><strong class=""health"" data-health></strong></summary><div class=""provider-body""><div><label class=""enable""><input type=""checkbox"" data-enabled> Подключить</label></div><div class=""fields""><div class=""health-detail"" data-health-detail></div><label>Token<input type=""password"" data-field=""token"" autocomplete=""off""></label><label>Endpoint, если используется<input type=""text"" data-field=""endpoint"" autocomplete=""off""></label><div class=""saved"" data-saved></div></div></div></details>
@@ -12586,7 +13174,7 @@ public class DonConnectWidgetServer
   </style>
 </head>
 <body>
-  <header><div class=""brand-title""><h1>DonConnect Editors</h1><span class=""version-badge"">0.13.0-beta.3.21</span></div><div class=""header-actions""><a class=""header-link"" id=""providersLink"" href=""/donconnect/providers"">Providers</a><label class=""language""><span id=""languageLabel"">Language</span><select id=""languageSelect""><option value=""en"">English</option><option value=""ru"">&#1056;&#1091;&#1089;&#1089;&#1082;&#1080;&#1081;</option><option value=""uk"">&#1059;&#1082;&#1088;&#1072;&#1111;&#1085;&#1089;&#1100;&#1082;&#1072;</option></select></label></div></header>  <main>
+  <header><div class=""brand-title""><h1>DonConnect Editors</h1><span class=""version-badge"">0.13.0-beta.3.23</span></div><div class=""header-actions""><a class=""header-link"" id=""providersLink"" href=""/donconnect/providers"">Providers</a><label class=""language""><span id=""languageLabel"">Language</span><select id=""languageSelect""><option value=""en"">English</option><option value=""ru"">&#1056;&#1091;&#1089;&#1089;&#1082;&#1080;&#1081;</option><option value=""uk"">&#1059;&#1082;&#1088;&#1072;&#1111;&#1085;&#1089;&#1100;&#1082;&#1072;</option></select></label></div></header>  <main>
     <section class=""controls"">
       <nav class=""tabs""><button class=""tab active"" data-tab=""donation"">Donation</button><button class=""tab"" data-tab=""goal"">Goal</button><button class=""tab"" data-tab=""milestones"">Goal milestones</button><button class=""tab"" data-tab=""timer"">Timer</button><button class=""tab"" data-tab=""credits"">Credits</button><button class=""tab"" data-tab=""leaderboard"">Leaderboard</button><button class=""tab"" data-tab=""filter"">Blocked</button><button class=""tab"" data-tab=""history"">OBS Dock</button></nav>
 
@@ -13532,11 +14120,20 @@ public class DonConnectWidgetServer
         if (preview) showPreview();
         return;
       }
-      if (data.eventId !== lastEventId) {
+      if (data.eventId === lastEventId)
+        return;
+      if (data.eventId < lastEventId) {
+        // Виджет-сервер перезапустился и счётчик событий сбросился
+        // (в latest лежит заглушка Widget Test). Синхронизируем молча,
+        // иначе каждый рестарт Streamer.bot показывал бы ложный алёрт.
         lastEventId = data.eventId;
         donation = data.donation || donation;
-        render(true);
+        render(false);
+        return;
       }
+      lastEventId = data.eventId;
+      donation = data.donation || donation;
+      render(true);
     }
     function applySettings(current) {
       if (!current) return;

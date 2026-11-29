@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.13.0-beta.3.23 - Trula.io provider
+
+- Added Trula.io as a donation provider: donations arrive over the official Trula WebSocket (`wss://trula.io/ws/api`) in push mode, with no API polling in normal operation.
+- The provider uses the same managed WebSocket transport introduced in Hotfix 22, so Trula works on Wine and on Windows systems with the broken system WebSocket component.
+- A REST fallback (`GET /api/v1/public/events`) activates only while the WebSocket is unavailable; the first snapshot is used as a baseline, so old history from the 7-day log is never replayed as new alerts.
+- Point-redemption events (`type=redemption`) are ignored; only donations are forwarded to Streamer.bot events. A dedicated `donconnect.donation.trula` trigger was registered.
+- Connect the provider on the DonConnect providers page with a secret token from the Trula dashboard ("Integration" section, `events:read` permission only), or via the `SetupTrula` action with the `trulaToken` argument.
+- Provider diagnostics show the active transport (`websocket` or `rest-polling`), and invalid tokens stop retries with a clear message instead of looping.
+- Fixed a spurious "Widget Test" donation alert in OBS every time the widget server restarted: the alert page now resyncs silently when the event counter resets instead of treating the placeholder donation as a new event.
+
 ## 0.13.0-beta.3.22 - DonatePay over Centrifugo
 
 - DonatePay RU donations now arrive over the official Centrifugo WebSocket (`wss://centrifugo.donatepay.ru`), delivering instantly and bypassing the REST "1 request per 20 seconds" limit that previously caused `429 Too Many Requests` disconnects.
