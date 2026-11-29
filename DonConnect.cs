@@ -17,7 +17,7 @@ public class CPHInline
 {
     private static DonationBridgeRuntime Runtime;
     private static readonly object GlobalDedupeLock = new object();
-    private const string CurrentVersion = "0.13.0-beta.3.21";
+    private const string CurrentVersion = "0.13.0-beta.3.23";
     private const string UpdateFeedUrl = "https://raw.githubusercontent.com/DrPlankton/DonConnect/main/version.json";
 
     public void Init()
@@ -223,12 +223,32 @@ public class CPHInline
 
         Runtime.Settings.Set(providerKey + ".apiKey", apiKey.Trim(), true);
         Runtime.Settings.Set(providerKey + ".apiHost", FirstNonEmpty(apiHost, "https://donatepay.ru").Trim().TrimEnd('/'), true);
-        Runtime.Settings.Set(providerKey + ".pollSeconds", FirstNonEmpty(ReadArg("donatePayPollSeconds"), "20").Trim(), true);
+        Runtime.Settings.Set(providerKey + ".pollSeconds", FirstNonEmpty(ReadArg("donatePayPollSeconds"), "25").Trim(), true);
         Runtime.Settings.Set(providerKey + ".lastTransactionId", "", true);
         Runtime.Settings.Set(providerKey + ".seenDonationIds", "", true);
         Runtime.Settings.Set(providerKey + ".enabledAt", DateTime.UtcNow.ToString("o"), true);
         Runtime.Settings.Set(providerKey + ".enabled", "true", true);
         Runtime.Logger.Info(displayName + " API key сохранен. Host=" + FirstNonEmpty(apiHost, "https://donatepay.ru").Trim().TrimEnd('/'));
+        Runtime.Start();
+        return true;
+    }
+
+    public bool SetupTrula()
+    {
+        EnsureRuntime();
+        string token = FirstNonEmpty(ReadArg("trulaToken"), ReadArg("trulaSecretToken"));
+        if (string.IsNullOrWhiteSpace(token))
+        {
+            Runtime.Logger.Warn("Trula: укажите trulaToken.");
+            return false;
+        }
+
+        Runtime.Settings.Set("trula.token", token.Trim(), true);
+        Runtime.Settings.Set("trula.apiHost", "https://trula.io", true);
+        Runtime.Settings.Set("trula.pollSeconds", FirstNonEmpty(ReadArg("trulaPollSeconds"), "25").Trim(), true);
+        Runtime.Settings.Set("trula.enabledAt", DateTime.UtcNow.ToString("o"), true);
+        Runtime.Settings.Set("trula.enabled", "true", true);
+        Runtime.Logger.Info("Trula: секретный токен сохранен.");
         Runtime.Start();
         return true;
     }
@@ -1045,7 +1065,8 @@ public class CPHInline
                 "donatestream",
                 "destream",
                 "donatex",
-                "oda"
+                "oda",
+                "trula"
             };
 
             foreach (string key in providerKeys)
@@ -1084,6 +1105,7 @@ public class CPHInline
                 AddProvider(new DeStreamProvider(Settings, Logger));
                 AddProvider(new DonateXProvider(Settings, Logger));
                 AddProvider(new OdaProvider(Settings, Logger));
+                AddProvider(new TrulaProvider(Settings, Logger));
                 WarnAboutProviderConflicts();
 
                 foreach (var provider in Providers)
@@ -1514,6 +1536,7 @@ public class CPHInline
             RegisterTrigger("deStream donation", "donconnect.donation.destream", "DonConnect", "Donations");
             RegisterTrigger("DonateX.gg donation", "donconnect.donation.donatex", "DonConnect", "Donations");
             RegisterTrigger("ODA donation", "donconnect.donation.oda", "DonConnect", "Donations");
+            RegisterTrigger("Trula donation", "donconnect.donation.trula", "DonConnect", "Donations");
         }
 
         private void RegisterTrigger(string triggerName, string eventName, params string[] categories)
@@ -1589,6 +1612,9 @@ public class CPHInline
                 + ", apiBase=" + Settings.Get("oda.apiBase", "https://api.oda.digital")));
             lines.Add(StatusLine("Generic API", Settings.GetBool("generic.enabled", false),
                 "endpoint=" + SavedMissing(Settings.Get("generic.endpoint", ""))));
+            lines.Add(StatusLine("Trula", Settings.GetBool("trula.enabled", false),
+                "token=" + SavedMissing(Settings.Get("trula.token", ""))
+                + ", apiBase=" + Settings.Get("trula.apiHost", "https://trula.io")));
             lines.Add(StatusLine("Credits", Settings.GetBool("STREAMERBOT_CREDITS_ENABLED", false),
                 "section=" + Settings.Get("STREAMERBOT_CREDITS_SECTION", "\u0414\u043e\u043d\u0430\u0442\u044b")
                 + ", fields=" + Settings.Get("STREAMERBOT_CREDITS_FIELDS", "name,amount")));
@@ -1611,6 +1637,7 @@ public class CPHInline
             AddProviderHealth(lines, ref enabledCount, "deStream", "destream", "clientId", "accessToken");
             AddProviderHealth(lines, ref enabledCount, "DonateX.gg", "donatex", "accessToken");
             AddProviderHealth(lines, ref enabledCount, "ODA", "oda", "accessToken");
+            AddProviderHealth(lines, ref enabledCount, "Trula", "trula", "token");
             AddProviderHealth(lines, ref enabledCount, "Generic API", "generic", "endpoint");
 
             if (enabledCount == 0)
@@ -1756,7 +1783,11 @@ public class CPHInline
                 string skipped = Settings.Get(key + ".diagnostics.skipped", "");
                 string apiStatus = Settings.Get(key + ".diagnostics.apiStatus", "");
                 string apiMessage = Settings.Get(key + ".diagnostics.apiMessage", "");
+                string transport = Settings.Get(key + ".diagnostics.transport", "n/a");
+                string channel = Settings.Get(key + ".diagnostics.channel", "");
                 lines.Add("  host=" + ShortError(host));
+                lines.Add("  transport=" + ShortError(transport)
+                    + (string.IsNullOrWhiteSpace(channel) ? "" : ", channel=" + ShortError(channel)));
                 if (!string.IsNullOrWhiteSpace(root) || !string.IsNullOrWhiteSpace(shape) || !string.IsNullOrWhiteSpace(skipped))
                     lines.Add("  root=" + ShortError(root) + ", first=" + ShortError(shape) + ", skipped=" + ShortError(skipped));
                 if (!string.IsNullOrWhiteSpace(apiStatus) || !string.IsNullOrWhiteSpace(apiMessage))
@@ -2509,6 +2540,7 @@ public class CPHInline
             AddEnabledService(services, "Donate.Stream", "donatestream.enabled");
             AddEnabledService(services, "deStream", "destream.enabled");
             AddEnabledService(services, "ODA", "oda.enabled");
+            AddEnabledService(services, "Trula", "trula.enabled");
             AddEnabledService(services, "Generic API", "generic.enabled");
             return services;
         }
@@ -2806,6 +2838,8 @@ public class CPHInline
                 return "donatex";
             if (normalized == "oda" || normalized == "opendonationassistant")
                 return "oda";
+            if (normalized == "trula" || normalized == "trulaio")
+                return "trula";
             if (normalized == "streamelements")
                 return "streamelements";
             if (normalized == "streamlabs")
@@ -3256,6 +3290,11 @@ public class CPHInline
                 yield return "donconnect.donation.oda";
                 yield break;
             }
+            if (normalized == "trula")
+            {
+                yield return "donconnect.donation.trula";
+                yield break;
+            }
         }
 
         private void AddProvider(IDonationProvider provider)
@@ -3422,7 +3461,7 @@ public static class DonConnectNetwork
         Configure();
         int safeTimeout = Math.Max(1000, timeoutMs);
         request.Accept = "application/json";
-        request.UserAgent = "DonConnect/0.13.0-beta.3.21";
+        request.UserAgent = "DonConnect/0.13.0-beta.3.23";
         request.Timeout = safeTimeout;
         request.ReadWriteTimeout = safeTimeout;
         request.KeepAlive = false;
@@ -5018,6 +5057,13 @@ public class DonatePayProvider : IDonationProvider
     private readonly BridgeSettings Settings;
     private readonly BridgeLogger Logger;
     private CancellationTokenSource Cancellation;
+    private RawWebSocketClient Socket;
+    private readonly object ApiWindowLock = new object();
+    private readonly object SeenLock = new object();
+    private HashSet<string> SeenIds;
+    private bool cursorInit;
+    private bool baselineOnly;
+    private DateTime enabledAtUtc = DateTime.MinValue;
 
     public string ProviderName { get { return ProviderDisplayName; } }
     public event Action<UnifiedDonationEvent> DonationReceived;
@@ -5044,17 +5090,28 @@ public class DonatePayProvider : IDonationProvider
             return Task.FromResult(0);
         }
 
+        lock (SeenLock)
+            SeenIds = LoadSeenIds();
+
+        cursorInit = false;
         Cancellation = new CancellationTokenSource();
+        CancellationToken loopToken = Cancellation.Token;
         ProviderDiagnostics.Started(Settings, ProviderKey);
-        Task.Run(() => PollLoop(apiKey, Cancellation.Token));
-        Logger.Info(ProviderDisplayName + " polling запущен.");
+        Task.Run(() => RunLoop(apiKey, loopToken));
+        Logger.Info(ProviderDisplayName + ": наблюдение донатов запущено.");
         return Task.FromResult(0);
     }
 
     public Task DisconnectAsync()
     {
-        if (Cancellation != null)
-            Cancellation.Cancel();
+        try
+        {
+            if (Cancellation != null)
+                Cancellation.Cancel();
+            CloseSocket();
+        }
+        catch { }
+
         ProviderDiagnostics.Stopped(Settings, ProviderKey);
         return Task.FromResult(0);
     }
@@ -5067,6 +5124,9 @@ public class DonatePayProvider : IDonationProvider
 
         try
         {
+            if (!ReserveApiWindow())
+                return Task.FromResult(true);
+
             HttpGetJson(ApiBase() + "/api/v1/user?access_token=" + Uri.EscapeDataString(apiKey));
             Logger.Info(ProviderDisplayName + ": API key успешно проверен.");
             return Task.FromResult(true);
@@ -5078,66 +5138,79 @@ public class DonatePayProvider : IDonationProvider
         }
     }
 
-    private async Task PollLoop(string apiKey, CancellationToken token)
+    // Основной транспорт — Centrifugo WebSocket (push, без REST-лимитов).
+    // REST /api/v1/transactions остаётся резервным режимом и вызывается
+    // не чаще официального лимита DonatePay (1 запрос в 20 секунд на IP).
+    private async Task RunLoop(string apiKey, CancellationToken token)
     {
-        string lastId = Settings.Get(ProviderKey + ".lastTransactionId", "");
-        var seenIds = LoadSeenIds();
-        bool baselineOnly = string.IsNullOrWhiteSpace(lastId) && seenIds.Count == 0;
-        DateTime acceptFrom = DateTime.UtcNow.AddMinutes(-5);
-        DateTime enabledAt = SafeDate(Settings.Get(ProviderKey + ".enabledAt", DateTime.UtcNow.ToString("o"))).AddSeconds(-10);
-        TimeSpan pollDelay = TimeSpan.FromSeconds(PollSeconds());
+        int socketFailures = 0;
+        DateTime lastSocketAttemptUtc = DateTime.MinValue;
+        bool socketRetryPending = false;
+        int socketRetryDelayMs = 0;
 
         while (!token.IsCancellationRequested)
         {
-            try
+            string socketUrl = CentrifugoUrl();
+
+            if (!string.IsNullOrEmpty(socketUrl) && socketFailures < 3)
             {
-                Settings.Set(ProviderKey + ".diagnostics.nextRetryAt", "now", true);
-                List<UnifiedDonationEvent> donations = FetchDonations(apiKey, lastId);
-                ProviderDiagnostics.PollOk(Settings, ProviderKey, donations.Count);
-                Settings.Set(ProviderKey + ".diagnostics.polling", "started", true);
-                Settings.Set(ProviderKey + ".diagnostics.lastFetchAt", DateTime.UtcNow.ToString("o"), true);
-                Settings.Set(ProviderKey + ".diagnostics.lastFetchCount", donations.Count.ToString(CultureInfo.InvariantCulture), true);
-                Settings.Set(ProviderKey + ".diagnostics.lastNewCount", "0", true);
-                Settings.Set(ProviderKey + ".diagnostics.lastError", "none", true);
-                Settings.Set(ProviderKey + ".diagnostics.seenCount", seenIds.Count.ToString(CultureInfo.InvariantCulture), true);
-                Logger.Debug(ProviderDisplayName + ": fetched " + donations.Count.ToString(CultureInfo.InvariantCulture) + " donations.");
-                string newestId = lastId;
-                int newCount = 0;
-
-                foreach (var donation in donations)
+                lastSocketAttemptUtc = DateTime.UtcNow;
+                try
                 {
-                    if (!string.IsNullOrWhiteSpace(donation.DonationId))
-                        newestId = donation.DonationId;
+                    TimeSpan socketLifetime = ConnectAndListen(apiKey, socketUrl, token);
+                    ProviderDiagnostics.Disconnected(Settings, ProviderKey, "centrifugo connection closed");
 
-                    string seenId = BuildSeenId(donation);
-                    if (seenIds.Contains(seenId))
-                        continue;
-
-                    seenIds.Add(seenId);
-                    bool isFreshAfterSetup = donation.Timestamp >= enabledAt && donation.Timestamp >= acceptFrom;
-                    if ((!baselineOnly || isFreshAfterSetup) && DonationReceived != null)
+                    if (socketLifetime >= TimeSpan.FromSeconds(45))
                     {
-                        newCount++;
-                        DonationReceived(donation);
+                        socketFailures = 0;
+                        Logger.Warn(ProviderDisplayName + ": Centrifugo закрыл соединение, переподключение.");
+                        await DelaySafe(3000, token);
                     }
+                    else
+                    {
+                        socketFailures++;
+                        Logger.Warn(ProviderDisplayName + ": Centrifugo закрыл соединение сразу после подписки ("
+                            + socketFailures + "), переподключение с паузой.");
+                        await DelaySafe(Math.Min(5000 * socketFailures, 60000), token);
+                    }
+                    continue;
                 }
-                Settings.Set(ProviderKey + ".diagnostics.lastNewCount", newCount.ToString(CultureInfo.InvariantCulture), true);
-                SaveSeenIds(seenIds);
-                Settings.Set(ProviderKey + ".diagnostics.seenCount", seenIds.Count.ToString(CultureInfo.InvariantCulture), true);
-
-                if (!string.IsNullOrWhiteSpace(newestId) && newestId != lastId)
+                catch (OperationCanceledException)
                 {
-                    lastId = newestId;
-                    Settings.Set(ProviderKey + ".lastTransactionId", lastId, true);
+                    return;
+                }
+                catch (Exception ex)
+                {
+                    socketFailures++;
+                    ProviderDiagnostics.Disconnected(Settings, ProviderKey, ex.Message);
+                    Settings.Set(ProviderKey + ".diagnostics.lastError", ex.Message, true);
+                    Logger.Warn(ProviderDisplayName + ": Centrifugo недоступен (" + socketFailures + "). " + ex.Message);
+
+                    if (IsInvalidTokenMessage(ex.Message))
+                    {
+                        Settings.Set(ProviderKey + ".diagnostics.polling", "stopped-invalid-token", true);
+                        Settings.Set(ProviderKey + ".diagnostics.nextRetryAt", "n/a", true);
+                        Logger.Warn(ProviderDisplayName + ": API key отклонен сервисом. Проверьте ключ из DonatePay -> API -> Your API key.");
+                        return;
+                    }
+
+                    socketRetryDelayMs = Math.Min(5000 * socketFailures, 60000);
+                    Settings.Set(ProviderKey + ".diagnostics.nextRetryAt", DateTime.UtcNow.AddMilliseconds(socketRetryDelayMs).ToString("o"), true);
+                    socketRetryPending = true;
                 }
 
-                if (baselineOnly)
+                if (socketRetryPending)
                 {
-                    baselineOnly = false;
-                    Logger.Info(ProviderDisplayName + ": текущая история отмечена, новые донаты будут отправляться в Streamer.bot.");
+                    await DelaySafe(socketRetryDelayMs, token);
+                    continue;
                 }
             }
-            catch (TaskCanceledException)
+
+            try
+            {
+                PollOnce(apiKey);
+            }
+            catch (OperationCanceledException)
             {
                 return;
             }
@@ -5145,13 +5218,7 @@ public class DonatePayProvider : IDonationProvider
             {
                 ProviderDiagnostics.Disconnected(Settings, ProviderKey, ex.Message);
                 Settings.Set(ProviderKey + ".diagnostics.lastError", ex.Message, true);
-                if (ex.Message.IndexOf("429", StringComparison.OrdinalIgnoreCase) >= 0
-                    || ex.Message.IndexOf("Too Many Requests", StringComparison.OrdinalIgnoreCase) >= 0)
-                {
-                    pollDelay = TimeSpan.FromMinutes(5);
-                    Settings.Set(ProviderKey + ".diagnostics.nextRetryAt", DateTime.UtcNow.Add(pollDelay).ToString("o"), true);
-                }
-                if (ex.Message.IndexOf("Incorrect token", StringComparison.OrdinalIgnoreCase) >= 0)
+                if (IsInvalidTokenMessage(ex.Message))
                 {
                     Settings.Set(ProviderKey + ".diagnostics.polling", "stopped-invalid-token", true);
                     Settings.Set(ProviderKey + ".diagnostics.nextRetryAt", "n/a", true);
@@ -5161,63 +5228,490 @@ public class DonatePayProvider : IDonationProvider
                 Logger.Warn(ProviderDisplayName + ": ошибка polling. " + ex.Message);
             }
 
-            await Task.Delay(pollDelay, token);
-            pollDelay = TimeSpan.FromSeconds(PollSeconds());
+            if (socketFailures >= 3 && !string.IsNullOrEmpty(socketUrl)
+                && (DateTime.UtcNow - lastSocketAttemptUtc) > TimeSpan.FromMinutes(5))
+                socketFailures = 0;
+
+            await DelaySafe(PollSeconds() * 1000, token);
         }
+    }
+
+    private TimeSpan ConnectAndListen(string apiKey, string socketUrl, CancellationToken token)
+    {
+        DateTime startedUtc = DateTime.UtcNow;
+        string connToken = RequestSocketToken(apiKey, null, null);
+        string userId = JwtClaim(connToken, "sub");
+        if (string.IsNullOrWhiteSpace(userId))
+            userId = Settings.Get(ProviderKey + ".userId", "");
+        if (string.IsNullOrWhiteSpace(userId))
+            throw new Exception("DonatePay: не удалось определить user ID для канала Centrifugo.");
+        Settings.Set(ProviderKey + ".userId", userId, true);
+        string channel = "$public:" + userId;
+
+        var socket = new RawWebSocketClient();
+        Socket = socket;
+        try
+        {
+            socket.Connect(socketUrl, 15000);
+
+            socket.SendText("{\"params\":{\"token\":\"" + JsonEscape(connToken) + "\"},\"id\":1}");
+            JObject connectJson = ParseObject(ReceiveOrThrow(socket, token, "connect"), "connect");
+            ThrowIfCentrifugoError(connectJson, "подключение");
+
+            string clientId = SafeString(connectJson["result"] != null ? connectJson["result"]["client"] : null);
+            if (string.IsNullOrWhiteSpace(clientId))
+                throw new Exception("DonatePay Centrifugo: пустой client id в ответе подключения.");
+
+            JToken result = connectJson["result"];
+            bool expires = result != null && SafeString(result["expires"]).Equals("true", StringComparison.OrdinalIgnoreCase);
+            int ttl = SafeInt(result != null ? result["ttl"] : null);
+            DateTime sessionDeadline = expires && ttl > 120
+                ? DateTime.UtcNow.AddSeconds(ttl - 60)
+                : DateTime.MaxValue;
+
+            string subToken = RequestSocketToken(apiKey, channel, clientId);
+            socket.SendText("{\"params\":{\"channel\":\"" + JsonEscape(channel) + "\",\"token\":\"" + JsonEscape(subToken) + "\"},\"method\":1,\"id\":2}");
+            JObject subJson = ParseObject(ReceiveOrThrow(socket, token, "subscribe"), "subscribe");
+            ThrowIfCentrifugoError(subJson, "подписка");
+
+            Settings.Set(ProviderKey + ".diagnostics.transport", "centrifugo", true);
+            Settings.Set(ProviderKey + ".diagnostics.polling", "started", true);
+            Settings.Set(ProviderKey + ".diagnostics.channel", channel, true);
+            Settings.Set(ProviderKey + ".diagnostics.lastError", "none", true);
+            Settings.Set(ProviderKey + ".diagnostics.nextRetryAt", "now", true);
+            ProviderDiagnostics.Connected(Settings, ProviderKey);
+            Logger.Info(ProviderDisplayName + ": Centrifugo подключен, канал " + channel + ".");
+
+            while (!token.IsCancellationRequested)
+            {
+                string frame = ReceiveOrThrow(socket, token, "ожидание событий");
+                if (frame == null)
+                    break;
+                if (frame.Length > 0)
+                    HandleFrame(frame);
+                if (DateTime.UtcNow >= sessionDeadline)
+                {
+                    Logger.Info(ProviderDisplayName + ": сессия Centrifugo истекает, обновляю токен.");
+                    break;
+                }
+            }
+
+            return DateTime.UtcNow - startedUtc;
+        }
+        finally
+        {
+            CloseSocket();
+        }
+    }
+
+    // Отмена выполняется через Abort(): блокирующий Read бросит исключение,
+    // которое здесь переводится обратно в OperationCanceledException.
+    private static string ReceiveOrThrow(RawWebSocketClient socket, CancellationToken token, string stage)
+    {
+        try
+        {
+            return socket.ReceiveText();
+        }
+        catch (Exception ex)
+        {
+            if (token.IsCancellationRequested)
+                throw new OperationCanceledException(stage, ex);
+            if (ex is EndOfStreamException || ex is System.Net.Sockets.SocketException)
+                return null;
+            throw;
+        }
+    }
+
+    private void HandleFrame(string raw)
+    {
+        foreach (string line in raw.Split(new[] { '\n' }, StringSplitOptions.RemoveEmptyEntries))
+        {
+            try
+            {
+                HandleSingleFrame(line);
+            }
+            catch (Exception ex)
+            {
+                Logger.Warn(ProviderDisplayName + ": не удалось разобрать событие Centrifugo. " + ex.Message);
+            }
+        }
+    }
+
+    private void HandleSingleFrame(string line)
+    {
+        JObject root;
+        try
+        {
+            root = JObject.Parse(line);
+        }
+        catch
+        {
+            return;
+        }
+
+        JToken result = root["result"];
+        if (result == null)
+            return;
+
+        JToken data = result["data"];
+        JToken notification = data == null
+            ? null
+            : (data["data"] != null ? data["data"]["notification"] : null) ?? data["notification"];
+        if (notification == null)
+            return;
+
+        string type = SafeString(notification["type"]);
+        if (!string.IsNullOrEmpty(type) && !type.Equals("donation", StringComparison.OrdinalIgnoreCase))
+            return;
+
+        JToken vars = notification["vars"];
+        decimal amount = SafeDecimal(FirstNonEmpty(
+            SafeString(notification["sum"]),
+            SafeString(vars != null ? vars["sum"] : null)));
+        if (amount <= 0)
+            return;
+
+        string userName = FirstNonEmpty(
+            SafeString(notification["what"]),
+            SafeString(vars != null ? vars["name"] : null),
+            "Anonymous");
+        string currency = FirstNonEmpty(
+            SafeString(vars != null ? vars["currency"] : null),
+            SafeString(notification["currency"]),
+            "RUB");
+
+        var donation = new UnifiedDonationEvent
+        {
+            Source = ProviderDisplayNameForHost(),
+            ProviderName = ProviderDisplayNameForHost(),
+            EventType = "donation",
+            DonationId = SafeString(notification["id"]),
+            UserName = userName,
+            Amount = amount,
+            Currency = currency,
+            Message = FirstNonEmpty(
+                SafeString(vars != null ? vars["comment"] : null),
+                SafeString(notification["comment"])),
+            Timestamp = DateTime.UtcNow,
+            IsAnonymous = userName == "Anonymous",
+            RawJson = notification.ToString(Formatting.None)
+        };
+
+        string seenId = "dp-" + (string.IsNullOrWhiteSpace(donation.DonationId) ? BuildSeenId(donation) : donation.DonationId);
+        if (!MarkSeen(seenId))
+            return;
+
+        Settings.Set(ProviderKey + ".diagnostics.lastFetchAt", DateTime.UtcNow.ToString("o"), true);
+        Settings.Set(ProviderKey + ".diagnostics.lastFetchCount", "1", true);
+        Settings.Set(ProviderKey + ".diagnostics.lastNewCount", "1", true);
+        Settings.Set(ProviderKey + ".diagnostics.lastError", "none", true);
+        Logger.Info(ProviderDisplayName + ": донат " + donation.Amount.ToString(CultureInfo.InvariantCulture) + " "
+            + donation.Currency + " от " + donation.UserName + ".");
+
+        if (DonationReceived != null)
+            DonationReceived(donation);
+    }
+
+    private void PollOnce(string apiKey)
+    {
+        if (!cursorInit)
+        {
+            lock (SeenLock)
+            {
+                if (SeenIds == null)
+                    SeenIds = LoadSeenIds();
+                baselineOnly = string.IsNullOrWhiteSpace(Settings.Get(ProviderKey + ".lastTransactionId", "")) && SeenIds.Count == 0;
+            }
+            enabledAtUtc = SafeDate(Settings.Get(ProviderKey + ".enabledAt", DateTime.UtcNow.ToString("o"))).AddSeconds(-10);
+            cursorInit = true;
+        }
+
+        Settings.Set(ProviderKey + ".diagnostics.transport", "rest-polling", true);
+
+        if (!ReserveApiWindow())
+            return;
+
+        string afterId = Settings.Get(ProviderKey + ".lastTransactionId", "");
+        HashSet<string> seenIds;
+        lock (SeenLock)
+        {
+            if (SeenIds == null)
+                SeenIds = LoadSeenIds();
+            seenIds = SeenIds;
+        }
+        DateTime acceptFrom = DateTime.UtcNow.AddMinutes(-5);
+
+        List<UnifiedDonationEvent> donations = FetchDonations(apiKey, afterId);
+        ProviderDiagnostics.PollOk(Settings, ProviderKey, donations.Count);
+        Settings.Set(ProviderKey + ".diagnostics.polling", "started", true);
+        Settings.Set(ProviderKey + ".diagnostics.lastFetchAt", DateTime.UtcNow.ToString("o"), true);
+        Settings.Set(ProviderKey + ".diagnostics.lastFetchCount", donations.Count.ToString(CultureInfo.InvariantCulture), true);
+        Settings.Set(ProviderKey + ".diagnostics.lastNewCount", "0", true);
+        Settings.Set(ProviderKey + ".diagnostics.lastError", "none", true);
+        Settings.Set(ProviderKey + ".diagnostics.seenCount", seenIds.Count.ToString(CultureInfo.InvariantCulture), true);
+        Logger.Debug(ProviderDisplayName + ": fetched " + donations.Count.ToString(CultureInfo.InvariantCulture) + " donations.");
+
+        string newestId = afterId;
+        int newCount = 0;
+        // Если REST-курсора нет (донаты приходили по Centrifugo, а id нотификаций
+        // и транзакций — разные последовательности), выдаём только свежие записи.
+        bool freshOnly = baselineOnly || string.IsNullOrWhiteSpace(afterId);
+        var toEmit = new List<UnifiedDonationEvent>();
+
+        lock (SeenLock)
+        {
+            foreach (var donation in donations)
+            {
+                if (!string.IsNullOrWhiteSpace(donation.DonationId))
+                    newestId = donation.DonationId;
+
+                string seenId = BuildSeenId(donation);
+                if (seenIds.Contains(seenId))
+                    continue;
+
+                seenIds.Add(seenId);
+                bool isFreshAfterSetup = donation.Timestamp >= enabledAtUtc && donation.Timestamp >= acceptFrom;
+                if (!freshOnly || isFreshAfterSetup)
+                    toEmit.Add(donation);
+            }
+
+            SaveSeenIds(seenIds);
+        }
+
+        foreach (var donation in toEmit)
+        {
+            newCount++;
+            if (DonationReceived != null)
+                DonationReceived(donation);
+        }
+
+        Settings.Set(ProviderKey + ".diagnostics.lastNewCount", newCount.ToString(CultureInfo.InvariantCulture), true);
+        Settings.Set(ProviderKey + ".diagnostics.seenCount", seenIds.Count.ToString(CultureInfo.InvariantCulture), true);
+
+        if (!string.IsNullOrWhiteSpace(newestId) && newestId != afterId)
+            Settings.Set(ProviderKey + ".lastTransactionId", newestId, true);
+
+        if (baselineOnly)
+        {
+            baselineOnly = false;
+            Logger.Info(ProviderDisplayName + ": текущая история отмечена, новые донаты будут отправляться в Streamer.bot.");
+        }
+    }
+
+    private bool MarkSeen(string id)
+    {
+        lock (SeenLock)
+        {
+            if (SeenIds == null)
+                SeenIds = LoadSeenIds();
+            if (SeenIds.Contains(id))
+                return false;
+            SeenIds.Add(id);
+            SaveSeenIds(SeenIds);
+            return true;
+        }
+    }
+
+    // Единое окно для всех запросов к /api/v1 этого провайдера: DonatePay
+    // разрешает 1 запрос в 20 секунд на IP. Окно переживает рестарты
+    // провайдера, поэтому состояния хранятся в Settings.
+    private bool ReserveApiWindow()
+    {
+        lock (ApiWindowLock)
+        {
+            DateTime now = DateTime.UtcNow;
+            DateTime earliest = now;
+
+            DateTime persisted;
+            if (DateTime.TryParse(Settings.Get(ProviderKey + ".diagnostics.nextApiCallAt", ""), null, DateTimeStyles.RoundtripKind, out persisted)
+                && persisted > now)
+                earliest = persisted;
+
+            DateTime lastCall;
+            if (DateTime.TryParse(Settings.Get(ProviderKey + ".diagnostics.lastApiCallAt", ""), null, DateTimeStyles.RoundtripKind, out lastCall))
+            {
+                DateTime nextAllowed = lastCall.AddSeconds(21);
+                if (nextAllowed > earliest)
+                    earliest = nextAllowed;
+            }
+
+            if (earliest > now)
+            {
+                Settings.Set(ProviderKey + ".diagnostics.nextRetryAt", earliest.ToString("o"), true);
+                return false;
+            }
+
+            Settings.Set(ProviderKey + ".diagnostics.lastApiCallAt", now.ToString("o"), true);
+            Settings.Set(ProviderKey + ".diagnostics.nextApiCallAt", "", true);
+            return true;
+        }
+    }
+
+    private void SetApiWindowDelay(int seconds)
+    {
+        lock (ApiWindowLock)
+            Settings.Set(ProviderKey + ".diagnostics.nextApiCallAt", DateTime.UtcNow.AddSeconds(Math.Max(21, seconds)).ToString("o"), true);
     }
 
     private int PollSeconds()
     {
         int seconds;
-        if (!int.TryParse(Settings.Get(ProviderKey + ".pollSeconds", "20"), NumberStyles.Integer, CultureInfo.InvariantCulture, out seconds))
-            seconds = 20;
-        if (seconds < 10)
-            seconds = 10;
+        if (!int.TryParse(Settings.Get(ProviderKey + ".pollSeconds", "25"), NumberStyles.Integer, CultureInfo.InvariantCulture, out seconds))
+            seconds = 25;
+        if (seconds < 25)
+            seconds = 25;
+        if (seconds > 300)
+            seconds = 300;
         return seconds;
     }
 
-    private HashSet<string> LoadSeenIds()
+    private string CentrifugoUrl()
     {
-        var result = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        string raw = Settings.Get(ProviderKey + ".seenDonationIds", "");
-        if (string.IsNullOrWhiteSpace(raw))
-            return result;
-        foreach (string part in raw.Split(new[] { '|' }, StringSplitOptions.RemoveEmptyEntries))
-            result.Add(part);
-        return result;
+        string custom = Settings.Get(ProviderKey + ".socketUrl", "").Trim();
+        if (!string.IsNullOrEmpty(custom))
+            return custom;
+
+        string host = ApiBase().ToLowerInvariant();
+        if (host.IndexOf("donatepay.eu", StringComparison.OrdinalIgnoreCase) >= 0)
+            return "wss://centrifugo.donatepay.eu/connection/websocket";
+        if (host.IndexOf("donatepay.ru", StringComparison.OrdinalIgnoreCase) >= 0)
+            return "wss://centrifugo.donatepay.ru/connection/websocket";
+        return "";
     }
 
-    private void SaveSeenIds(HashSet<string> seenIds)
+    private string RequestSocketToken(string apiKey, string channel, string client)
     {
-        var items = new List<string>();
-        foreach (string id in seenIds)
-            items.Add(id);
-        items.Sort(StringComparer.OrdinalIgnoreCase);
-        if (items.Count > 300)
-            items = items.GetRange(items.Count - 300, 300);
-        Settings.Set(ProviderKey + ".seenDonationIds", string.Join("|", items.ToArray()), true);
+        DonConnectNetwork.Configure();
+        var payload = new JObject();
+        payload["access_token"] = apiKey;
+        if (!string.IsNullOrEmpty(channel))
+        {
+            payload["channels"] = new JArray(channel);
+            if (!string.IsNullOrEmpty(client))
+                payload["client"] = client;
+        }
+
+        var request = (HttpWebRequest)WebRequest.Create(ApiBase() + "/api/v2/socket/token");
+        request.Method = "POST";
+        DonConnectNetwork.ApplyJsonDefaults(request, 15000);
+        request.ContentType = "application/json";
+        byte[] body = Encoding.UTF8.GetBytes(payload.ToString(Formatting.None));
+        request.ContentLength = body.Length;
+
+        try
+        {
+            using (var requestStream = request.GetRequestStream())
+                requestStream.Write(body, 0, body.Length);
+
+            using (var response = (HttpWebResponse)request.GetResponse())
+            using (var reader = new StreamReader(response.GetResponseStream(), Encoding.UTF8))
+            {
+                JObject json = JObject.Parse(reader.ReadToEnd());
+                if (!string.IsNullOrEmpty(channel))
+                {
+                    JToken channels = json["channels"];
+                    if (channels == null || !channels.HasValues || channels[0] == null)
+                        throw new Exception("DonatePay: не выдан токен подписки Centrifugo.");
+                    string subToken = SafeString(channels[0]["token"]);
+                    if (string.IsNullOrWhiteSpace(subToken))
+                        throw new Exception("DonatePay: пустой токен подписки Centrifugo.");
+                    return subToken;
+                }
+
+                string connToken = SafeString(json["token"]);
+                if (string.IsNullOrWhiteSpace(connToken))
+                    throw new Exception("DonatePay: не выдан токен подключения Centrifugo.");
+                return connToken;
+            }
+        }
+        catch (WebException ex)
+        {
+            string detail = ReadErrorBody(ex);
+            if (!string.IsNullOrEmpty(detail) && detail.IndexOf("Incorrect token", StringComparison.OrdinalIgnoreCase) >= 0)
+                throw new Exception("DonatePay: Incorrect token — API key не принят сервисом.");
+            throw new Exception("DonatePay socket token: " + (string.IsNullOrEmpty(detail) ? ex.Message : detail));
+        }
     }
 
-    private string BuildSeenId(UnifiedDonationEvent donation)
+    private static string ReadErrorBody(WebException ex)
     {
-        if (!string.IsNullOrWhiteSpace(donation.DonationId))
-            return donation.DonationId.Trim();
-        return (donation.UserName ?? "Anonymous") + "_"
-            + donation.Amount.ToString(CultureInfo.InvariantCulture) + "_"
-            + (donation.Currency ?? "") + "_"
-            + donation.Timestamp.ToUniversalTime().ToString("o");
+        try
+        {
+            if (ex == null || ex.Response == null)
+                return "";
+            using (var reader = new StreamReader(ex.Response.GetResponseStream(), Encoding.UTF8))
+            {
+                string text = reader.ReadToEnd() ?? "";
+                text = text.Trim();
+                return text.Length > 240 ? text.Substring(0, 240) : text;
+            }
+        }
+        catch
+        {
+            return "";
+        }
+    }
+
+    private static void ThrowIfCentrifugoError(JObject root, string stage)
+    {
+        JToken error = root == null ? null : root["error"];
+        if (error == null || error.Type != JTokenType.Object)
+            return;
+
+        int code = SafeInt(error["code"]);
+        string message = SafeString(error["message"]);
+        if (code == 0 && string.IsNullOrEmpty(message))
+            return;
+        throw new Exception("DonatePay Centrifugo (" + stage + "): " + (string.IsNullOrEmpty(message) ? "code " + code.ToString(CultureInfo.InvariantCulture) : message));
     }
 
     private List<UnifiedDonationEvent> FetchDonations(string apiKey, string afterId)
     {
         bool initialFetch = string.IsNullOrWhiteSpace(afterId);
         string url = ApiBase() + "/api/v1/transactions?access_token=" + Uri.EscapeDataString(apiKey)
-            + "&limit=25&order=" + (initialFetch ? "DESC" : "ASC");
+            + "&type=donation&limit=25&order=" + (initialFetch ? "DESC" : "ASC");
 
         if (!initialFetch)
             url += "&after=" + Uri.EscapeDataString(afterId);
 
-        string raw = HttpGetJson(url);
+        string raw;
+        try
+        {
+            raw = HttpGetJson(url);
+        }
+        catch (WebException ex)
+        {
+            var response = ex == null ? null : ex.Response as HttpWebResponse;
+            if (response != null && (int)response.StatusCode == 429)
+            {
+                int waitSeconds = 25;
+                string retryHeader = response.Headers["Retry-After"];
+                int retrySeconds;
+                if (int.TryParse(retryHeader, NumberStyles.Integer, CultureInfo.InvariantCulture, out retrySeconds) && retrySeconds > 0)
+                    waitSeconds = Math.Min(300, Math.Max(21, retrySeconds + 2));
+                else
+                {
+                    DateTime retryDate;
+                    if (DateTime.TryParse(retryHeader, CultureInfo.InvariantCulture,
+                        DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal, out retryDate))
+                    {
+                        int delta = (int)Math.Ceiling((retryDate - DateTime.UtcNow).TotalSeconds);
+                        if (delta > 0)
+                            waitSeconds = Math.Min(300, Math.Max(21, delta + 2));
+                    }
+                }
+                SetApiWindowDelay(waitSeconds);
+                throw new Exception("DonatePay: слишком много запросов (429), пауза " + waitSeconds + " с.");
+            }
+            throw;
+        }
+
+        if (raw != null && raw.TrimStart().StartsWith("<", StringComparison.Ordinal))
+        {
+            SetApiWindowDelay(25);
+            throw new Exception("DonatePay: сервер ответил HTML-страницей ограничения частоты, пауза 25 с.");
+        }
+
         JToken root = JToken.Parse(raw);
         Settings.Set(ProviderKey + ".diagnostics.root", DescribeRoot(root), true);
         Settings.Set(ProviderKey + ".diagnostics.apiStatus", SafeString(root["status"]), true);
@@ -5322,6 +5816,180 @@ public class DonatePayProvider : IDonationProvider
         return Settings.Get(ProviderKey + ".apiHost", DefaultApiHost).Trim().TrimEnd('/');
     }
 
+    private HashSet<string> LoadSeenIds()
+    {
+        var result = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        string raw = Settings.Get(ProviderKey + ".seenDonationIds", "");
+        if (string.IsNullOrWhiteSpace(raw))
+            return result;
+        foreach (string part in raw.Split(new[] { '|' }, StringSplitOptions.RemoveEmptyEntries))
+            result.Add(part);
+        return result;
+    }
+
+    private void SaveSeenIds(HashSet<string> seenIds)
+    {
+        var items = new List<string>();
+        foreach (string id in seenIds)
+            items.Add(id);
+        items.Sort(StringComparer.OrdinalIgnoreCase);
+        if (items.Count > 300)
+            items = items.GetRange(items.Count - 300, 300);
+        Settings.Set(ProviderKey + ".seenDonationIds", string.Join("|", items.ToArray()), true);
+    }
+
+    private string BuildSeenId(UnifiedDonationEvent donation)
+    {
+        if (!string.IsNullOrWhiteSpace(donation.DonationId))
+            return donation.DonationId.Trim();
+        return (donation.UserName ?? "Anonymous") + "_"
+            + donation.Amount.ToString(CultureInfo.InvariantCulture) + "_"
+            + (donation.Currency ?? "") + "_"
+            + donation.Timestamp.ToUniversalTime().ToString("o");
+    }
+
+    private void CloseSocket()
+    {
+        try
+        {
+            if (Socket != null)
+            {
+                Socket.Abort();
+                Socket.Dispose();
+                Socket = null;
+            }
+        }
+        catch { }
+    }
+
+    private static bool IsInvalidTokenMessage(string message)
+    {
+        return !string.IsNullOrEmpty(message)
+            && message.IndexOf("Incorrect token", StringComparison.OrdinalIgnoreCase) >= 0;
+    }
+
+    private static async Task DelaySafe(int milliseconds, CancellationToken token)
+    {
+        try
+        {
+            await Task.Delay(milliseconds, token);
+        }
+        catch (TaskCanceledException)
+        {
+        }
+    }
+
+    private static JObject ParseObject(string raw, string stage)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+            throw new Exception("DonatePay Centrifugo: пустой ответ на этапе " + stage + ".");
+        try
+        {
+            return JObject.Parse(raw);
+        }
+        catch (Exception ex)
+        {
+            throw new Exception("DonatePay Centrifugo: некорректный JSON на этапе " + stage + ". " + ex.Message);
+        }
+    }
+
+    private static string JsonEscape(string value)
+    {
+        if (string.IsNullOrEmpty(value))
+            return "";
+
+        var sb = new StringBuilder(value.Length + 8);
+        foreach (char ch in value)
+        {
+            switch (ch)
+            {
+                case '\\': sb.Append("\\\\"); break;
+                case '"': sb.Append("\\\""); break;
+                case '\n': sb.Append("\\n"); break;
+                case '\r': sb.Append("\\r"); break;
+                case '\t': sb.Append("\\t"); break;
+                default:
+                    if (ch < 32)
+                        sb.Append("\\u").Append(((int)ch).ToString("x4", CultureInfo.InvariantCulture));
+                    else
+                        sb.Append(ch);
+                    break;
+            }
+        }
+        return sb.ToString();
+    }
+
+    private static string JwtClaim(string jwt, string claim)
+    {
+        try
+        {
+            if (string.IsNullOrWhiteSpace(jwt))
+                return "";
+            string[] parts = jwt.Split('.');
+            if (parts.Length < 2)
+                return "";
+
+            string payload = parts[1].Replace('-', '+').Replace('_', '/');
+            switch (payload.Length % 4)
+            {
+                case 2: payload += "=="; break;
+                case 3: payload += "="; break;
+            }
+
+            string json = Encoding.UTF8.GetString(Convert.FromBase64String(payload));
+            JToken value = JToken.Parse(json)[claim];
+            return value == null ? "" : value.ToString();
+        }
+        catch
+        {
+            return "";
+        }
+    }
+
+    private static int SafeInt(JToken token)
+    {
+        int value;
+        return int.TryParse(SafeString(token), NumberStyles.Integer, CultureInfo.InvariantCulture, out value) ? value : 0;
+    }
+
+    private static string HttpGetJson(string url)
+    {
+        DonConnectNetwork.Configure();
+        var request = (HttpWebRequest)WebRequest.Create(url);
+        request.Method = "GET";
+        DonConnectNetwork.ApplyJsonDefaults(request, 15000);
+
+        using (var response = (HttpWebResponse)request.GetResponse())
+        using (var stream = response.GetResponseStream())
+        using (var reader = new StreamReader(stream, Encoding.UTF8))
+            return reader.ReadToEnd();
+    }
+
+    private static string SafeString(JToken token)
+    {
+        return token == null ? "" : token.ToString();
+    }
+
+    private static decimal SafeDecimal(string value)
+    {
+        decimal result;
+        return DonConnectNumbers.TryParseDecimal(value, out result) ? result : 0;
+    }
+
+    private static DateTime SafeDate(string value)
+    {
+        DateTime parsed;
+        return DateTime.TryParse(value, null, DateTimeStyles.RoundtripKind, out parsed) ? parsed.ToUniversalTime() : DateTime.UtcNow;
+    }
+
+    private static string FirstNonEmpty(params string[] values)
+    {
+        foreach (string value in values)
+            if (!string.IsNullOrWhiteSpace(value))
+                return value;
+        return "";
+    }
+
     private static JToken ExtractItems(JToken root)
     {
         if (root == null)
@@ -5385,7 +6053,7 @@ public class DonatePayProvider : IDonationProvider
         {
             var names = new List<string>();
             foreach (JProperty prop in root.Children<JProperty>())
-                names.Add(prop.Name + ":" + prop.Value.Type);
+                names.Add(prop.Name + ":" + prop.Type);
             return string.Join(",", names.ToArray());
         }
         if (root.Type == JTokenType.Array)
@@ -5417,43 +6085,780 @@ public class DonatePayProvider : IDonationProvider
             names.Add(prop.Name);
         return string.Join(",", names.ToArray());
     }
+}
 
-    private static string HttpGetJson(string url)
+// Минимальный клиент WebSocket (RFC 6455) поверх TcpClient + SslStream.
+// Нужен потому, что системный System.Net.WebSockets.WebSocketProtocolComponent
+// недоступен на части машин (ошибка инициализации под Wine и на Windows < 8),
+// из-за чего ClientWebSocket бросает исключение ещё до подключения.
+public class RawWebSocketClient : IDisposable
+{
+    private static readonly Random Rng = new Random();
+    private TcpClient Tcp;
+    private Stream Stream;
+    private readonly object WriteLock = new object();
+    private bool Closed;
+
+    public void Connect(string url, int timeoutMs)
+    {
+        var uri = new Uri(url);
+        if (!uri.Scheme.Equals("wss", StringComparison.OrdinalIgnoreCase))
+            throw new Exception("RawWebSocket: поддерживаются только wss:// адреса.");
+
+        DonConnectNetwork.Configure();
+        Tcp = new TcpClient();
+        if (!Tcp.ConnectAsync(uri.Host, uri.Port > 0 ? uri.Port : 443).Wait(timeoutMs))
+        {
+            Tcp.Close();
+            throw new TimeoutException("RawWebSocket: таймаут TCP-подключения к " + uri.Host + ".");
+        }
+
+        System.Net.Security.SslStream ssl;
+        try
+        {
+            ssl = new System.Net.Security.SslStream(Tcp.GetStream(), false);
+            ssl.AuthenticateAsClient(uri.Host);
+        }
+        catch (Exception)
+        {
+            ssl = new System.Net.Security.SslStream(Tcp.GetStream(), false,
+                delegate(object sender, System.Security.Cryptography.X509Certificates.X509Certificate certificate,
+                    System.Security.Cryptography.X509Certificates.X509Chain chain,
+                    System.Net.Security.SslPolicyErrors errors) { return true; });
+            ssl.AuthenticateAsClient(uri.Host);
+        }
+        Stream = ssl;
+
+        byte[] keyBytes = new byte[16];
+        lock (Rng) Rng.NextBytes(keyBytes);
+        string path = string.IsNullOrEmpty(uri.PathAndQuery) ? "/" : uri.PathAndQuery;
+        string request = "GET " + path + " HTTP/1.1\r\n"
+            + "Host: " + uri.Host + "\r\n"
+            + "Upgrade: websocket\r\n"
+            + "Connection: Upgrade\r\n"
+            + "Sec-WebSocket-Key: " + Convert.ToBase64String(keyBytes) + "\r\n"
+            + "Sec-WebSocket-Version: 13\r\n\r\n";
+        byte[] requestBytes = Encoding.ASCII.GetBytes(request);
+        Stream.Write(requestBytes, 0, requestBytes.Length);
+        Stream.Flush();
+
+        var header = new MemoryStream();
+        int matched = 0;
+        var one = new byte[1];
+        while (true)
+        {
+            int read = Stream.Read(one, 0, 1);
+            if (read <= 0)
+                throw new Exception("RawWebSocket: сервер закрыл соединение на рукопожатии.");
+            header.WriteByte(one[0]);
+            char expected = (matched == 0 || matched == 2) ? '\r' : '\n';
+            if ((char)one[0] == expected) matched++;
+            else matched = 0;
+            if (matched == 4)
+                break;
+            if (header.Length > 65536)
+                throw new Exception("RawWebSocket: слишком длинный отклик рукопожатия.");
+        }
+
+        string headers = Encoding.ASCII.GetString(header.ToArray());
+        string statusLine = headers.Split('\n')[0].Trim();
+        if (statusLine.IndexOf(" 101", StringComparison.Ordinal) < 0)
+            throw new Exception("RawWebSocket: сервер не принял WebSocket: " + statusLine);
+    }
+
+    public void SendPing()
+    {
+        SendFrame(9, new byte[0]);
+    }
+
+    public void SendText(string text)
+    {
+        SendFrame(1, Encoding.UTF8.GetBytes(text ?? ""));
+    }
+
+    private void SendFrame(byte opcode, byte[] payload)
+    {
+        Stream stream = Stream;
+        if (stream == null || Closed)
+            throw new IOException("RawWebSocket: соединение закрыто.");
+
+        byte[] mask = new byte[4];
+        lock (Rng) Rng.NextBytes(mask);
+
+        var head = new MemoryStream(16);
+        head.WriteByte((byte)(0x80 | opcode));
+        int length = payload.Length;
+        if (length < 126)
+        {
+            head.WriteByte((byte)(0x80 | length));
+        }
+        else if (length <= 65535)
+        {
+            head.WriteByte((byte)(0x80 | 126));
+            head.WriteByte((byte)((length >> 8) & 0xFF));
+            head.WriteByte((byte)(length & 0xFF));
+        }
+        else
+        {
+            head.WriteByte((byte)(0x80 | 127));
+            for (int shift = 56; shift >= 0; shift -= 8)
+                head.WriteByte((byte)(((long)length >> shift) & 0xFF));
+        }
+        head.Write(mask, 0, 4);
+
+        byte[] masked = new byte[length];
+        for (int i = 0; i < length; i++)
+            masked[i] = (byte)(payload[i] ^ mask[i & 3]);
+
+        byte[] headBytes = head.ToArray();
+        lock (WriteLock)
+        {
+            stream.Write(headBytes, 0, headBytes.Length);
+            if (length > 0)
+                stream.Write(masked, 0, length);
+            stream.Flush();
+        }
+    }
+
+    private void ReadExactly(byte[] buffer, int offset, int count)
+    {
+        Stream stream = Stream;
+        if (stream == null)
+            throw new IOException("RawWebSocket: соединение закрыто.");
+        int total = 0;
+        while (total < count)
+        {
+            int read = stream.Read(buffer, offset + total, count - total);
+            if (read <= 0)
+                throw new EndOfStreamException();
+            total += read;
+        }
+    }
+
+    // null означает корректное закрытие соединения сервером.
+    public string ReceiveText()
+    {
+        var message = new MemoryStream();
+        bool messageOpen = false;
+        while (true)
+        {
+            byte[] header = new byte[2];
+            ReadExactly(header, 0, 2);
+            bool fin = (header[0] & 0x80) != 0;
+            byte opcode = (byte)(header[0] & 0x0F);
+            bool masked = (header[1] & 0x80) != 0;
+            long length = header[1] & 0x7F;
+
+            if (length == 126)
+            {
+                byte[] extended = new byte[2];
+                ReadExactly(extended, 0, 2);
+                length = ((long)extended[0] << 8) | extended[1];
+            }
+            else if (length == 127)
+            {
+                byte[] extended = new byte[8];
+                ReadExactly(extended, 0, 8);
+                length = 0;
+                for (int i = 0; i < 8; i++)
+                    length = (length << 8) | extended[i];
+            }
+
+            if (length > 10L * 1024L * 1024L)
+                throw new Exception("RawWebSocket: кадр слишком большой (" + length + " байт).");
+
+            byte[] maskKey = null;
+            if (masked)
+            {
+                maskKey = new byte[4];
+                ReadExactly(maskKey, 0, 4);
+            }
+
+            byte[] payload = new byte[length];
+            if (length > 0)
+                ReadExactly(payload, 0, payload.Length);
+            if (maskKey != null)
+                for (int i = 0; i < payload.Length; i++)
+                    payload[i] = (byte)(payload[i] ^ maskKey[i & 3]);
+
+            if (opcode == 8)
+            {
+                Closed = true;
+                return null;
+            }
+            if (opcode == 9)
+            {
+                try { SendFrame(10, payload); } catch { }
+                continue;
+            }
+            if (opcode == 10)
+                continue;
+
+            message.Write(payload, 0, payload.Length);
+            messageOpen = true;
+            if (fin)
+                break;
+        }
+
+        if (!messageOpen || message.Length == 0)
+            return "";
+        return Encoding.UTF8.GetString(message.ToArray());
+    }
+
+    public void Abort()
+    {
+        Closed = true;
+        try { if (Stream != null) Stream.Close(); } catch { }
+        try { if (Tcp != null) Tcp.Close(); } catch { }
+    }
+
+    public void Dispose()
+    {
+        Abort();
+        try { if (Stream != null) Stream.Dispose(); } catch { }
+        try { if (Tcp != null) Tcp.Close(); } catch { }
+        Stream = null;
+        Tcp = null;
+    }
+}
+
+// Trula.io: основной транспорт — публичный WebSocket wss://trula.io/ws/api,
+// кадры вида {"type":"event","payload":{...}}. Резерв — REST /api/v1/public/events.
+// Права токена: events:read. Документация: https://trula.io/docs.
+public class TrulaProvider : IDonationProvider
+{
+    private const string ProviderKey = "trula";
+    private const string ProviderDisplayName = "Trula";
+    private const string DefaultApiHost = "https://trula.io";
+    private readonly BridgeSettings Settings;
+    private readonly BridgeLogger Logger;
+    private CancellationTokenSource Cancellation;
+    private RawWebSocketClient Socket;
+    private readonly object SeenLock = new object();
+    private readonly HashSet<string> SeenIds = new HashSet<string>();
+    private bool baselineDone;
+
+    public string ProviderName { get { return ProviderDisplayName; } }
+    public event Action<UnifiedDonationEvent> DonationReceived;
+
+    public TrulaProvider(BridgeSettings settings, BridgeLogger logger)
+    {
+        Settings = settings;
+        Logger = logger;
+    }
+
+    public Task ConnectAsync()
+    {
+        if (!Settings.GetBool(ProviderKey + ".enabled", false))
+            return Task.FromResult(0);
+
+        string token = Settings.Get(ProviderKey + ".token", "");
+        if (string.IsNullOrWhiteSpace(token))
+        {
+            Logger.Warn("Trula включен, но секретный токен не задан.");
+            ProviderDiagnostics.Missing(Settings, ProviderKey, "missing token");
+            return Task.FromResult(0);
+        }
+
+        Cancellation = new CancellationTokenSource();
+        CancellationToken loopToken = Cancellation.Token;
+        ProviderDiagnostics.Started(Settings, ProviderKey);
+        Task.Run(() => RunLoop(token.Trim(), loopToken));
+        Logger.Info("Trula: наблюдение донатов запущено.");
+        return Task.FromResult(0);
+    }
+
+    public Task DisconnectAsync()
+    {
+        try
+        {
+            if (Cancellation != null)
+                Cancellation.Cancel();
+            CloseSocket();
+        }
+        catch { }
+
+        ProviderDiagnostics.Stopped(Settings, ProviderKey);
+        return Task.FromResult(0);
+    }
+
+    public Task<bool> ValidateCredentialsAsync()
+    {
+        string token = Settings.Get(ProviderKey + ".token", "");
+        if (string.IsNullOrWhiteSpace(token))
+            return Task.FromResult(false);
+
+        try
+        {
+            FetchEvents(token.Trim(), 1);
+            Logger.Info("Trula: секретный токен успешно проверен.");
+            return Task.FromResult(true);
+        }
+        catch (Exception ex)
+        {
+            Logger.Warn("Trula: секретный токен не прошёл проверку. " + ex.Message);
+            return Task.FromResult(false);
+        }
+    }
+
+    // Основной транспорт — WebSocket (push). REST-опрос только как резерв,
+    // чтобы не упереться в лимит частоты запросов Trula при живом сокете.
+    private async Task RunLoop(string token, CancellationToken ct)
+    {
+        int socketFailures = 0;
+        DateTime lastSocketAttemptUtc = DateTime.MinValue;
+        bool socketRetryPending = false;
+        int socketRetryDelayMs = 0;
+
+        while (!ct.IsCancellationRequested)
+        {
+            if (socketFailures < 3)
+            {
+                lastSocketAttemptUtc = DateTime.UtcNow;
+                try
+                {
+                    TimeSpan socketLifetime = ConnectAndListen(token, ct);
+                    ProviderDiagnostics.Disconnected(Settings, ProviderKey, "trula socket closed");
+
+                    if (socketLifetime >= TimeSpan.FromSeconds(45))
+                    {
+                        socketFailures = 0;
+                        Logger.Warn("Trula: WebSocket закрыл соединение, переподключение.");
+                        await DelaySafe(3000, ct);
+                    }
+                    else
+                    {
+                        socketFailures++;
+                        Logger.Warn("Trula: WebSocket закрылся сразу после подключения ("
+                            + socketFailures + "), переподключение с паузой.");
+                        await DelaySafe(Math.Min(5000 * socketFailures, 60000), ct);
+                    }
+                    continue;
+                }
+                catch (OperationCanceledException)
+                {
+                    return;
+                }
+                catch (Exception ex)
+                {
+                    socketFailures++;
+                    ProviderDiagnostics.Disconnected(Settings, ProviderKey, ex.Message);
+                    Settings.Set(ProviderKey + ".diagnostics.lastError", ex.Message, true);
+                    Logger.Warn("Trula: WebSocket недоступен (" + socketFailures + "). " + ex.Message);
+
+                    if (IsInvalidTokenMessage(ex.Message))
+                    {
+                        Settings.Set(ProviderKey + ".diagnostics.polling", "stopped-invalid-token", true);
+                        Settings.Set(ProviderKey + ".diagnostics.nextRetryAt", "n/a", true);
+                        Logger.Warn("Trula: токен отклонён сервисом. Проверьте секретный токен в Trula -> Интеграция.");
+                        return;
+                    }
+
+                    socketRetryDelayMs = Math.Min(5000 * socketFailures, 60000);
+                    Settings.Set(ProviderKey + ".diagnostics.nextRetryAt", DateTime.UtcNow.AddMilliseconds(socketRetryDelayMs).ToString("o"), true);
+                    socketRetryPending = true;
+                }
+
+                if (socketRetryPending)
+                {
+                    await DelaySafe(socketRetryDelayMs, ct);
+                    continue;
+                }
+            }
+
+            if ((DateTime.UtcNow - lastSocketAttemptUtc) > TimeSpan.FromMinutes(5))
+                socketFailures = 0;
+
+            try
+            {
+                PollOnce(token);
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
+            catch (Exception ex)
+            {
+                ProviderDiagnostics.Disconnected(Settings, ProviderKey, ex.Message);
+                Settings.Set(ProviderKey + ".diagnostics.lastError", ex.Message, true);
+                Logger.Warn("Trula: не удалось получить события. " + ex.Message);
+            }
+
+            await DelaySafe(PollSeconds() * 1000, ct);
+        }
+    }
+
+    private TimeSpan ConnectAndListen(string token, CancellationToken ct)
+    {
+        DateTime startedUtc = DateTime.UtcNow;
+        var socket = new RawWebSocketClient();
+        Socket = socket;
+        DateTime lastFrameUtc = DateTime.UtcNow;
+        try
+        {
+            socket.Connect(SocketUrl(token), 15000);
+
+            // Сервер сразу присылает connected; дождаться его обязательно,
+            // иначе ошибка токена будет выглядеть как живое соединение.
+            string firstFrame = ReceiveOrThrow(socket, ct, "connected");
+            if (string.IsNullOrEmpty(firstFrame))
+                throw new Exception("Trula: соединение закрыто до подтверждения подключения.");
+            JObject hello = null;
+            try { hello = JObject.Parse(firstFrame); }
+            catch (Exception) { }
+            string helloType = hello == null ? "" : SafeString(hello["type"]).Trim().ToLowerInvariant();
+            if (helloType == "error")
+            {
+                JToken payload = hello["payload"];
+                string code = SafeString(payload != null ? payload["code"] : null);
+                string message = SafeString(payload != null ? payload["message"] : null);
+                throw new Exception("Trula: сервер отклонил подключение: " +
+                    (string.IsNullOrEmpty(message) ? "code " + code : message) + " (401)");
+            }
+            if (helloType != "connected")
+            {
+                HandleFrame(firstFrame);
+                throw new Exception("Trula: неожиданный первый кадр (ожидался connected): " + helloType + ".");
+            }
+            lastFrameUtc = DateTime.UtcNow;
+
+            Settings.Set(ProviderKey + ".diagnostics.transport", "websocket", true);
+            Settings.Set(ProviderKey + ".diagnostics.polling", "started", true);
+            Settings.Set(ProviderKey + ".diagnostics.lastError", "none", true);
+            Settings.Set(ProviderKey + ".diagnostics.nextRetryAt", "now", true);
+            ProviderDiagnostics.Connected(Settings, ProviderKey);
+            Logger.Info("Trula: WebSocket подключен.");
+
+            while (!ct.IsCancellationRequested)
+            {
+                if ((DateTime.UtcNow - lastFrameUtc) > TimeSpan.FromSeconds(45))
+                {
+                    try { socket.SendPing(); }
+                    catch (Exception) { break; }
+                    lastFrameUtc = DateTime.UtcNow;
+                }
+
+                string frame = ReceiveOrThrow(socket, ct, "ожидание событий");
+                if (frame == null)
+                    break;
+                if (frame.Length > 0)
+                {
+                    lastFrameUtc = DateTime.UtcNow;
+                    HandleFrame(frame);
+                }
+            }
+
+            return DateTime.UtcNow - startedUtc;
+        }
+        finally
+        {
+            CloseSocket();
+        }
+    }
+
+    private void HandleFrame(string raw)
+    {
+        foreach (string line in raw.Split(new[] { '\n' }, StringSplitOptions.RemoveEmptyEntries))
+        {
+            try
+            {
+                HandleSingleFrame(line);
+            }
+            catch (Exception ex)
+            {
+                Logger.Warn("Trula: не удалось разобрать событие WebSocket. " + ex.Message);
+            }
+        }
+    }
+
+    private void HandleSingleFrame(string line)
+    {
+        JObject frame = JObject.Parse(line);
+        string type = SafeString(frame["type"]).Trim().ToLowerInvariant();
+
+        if (type == "event")
+        {
+            JObject payload = frame["payload"] as JObject;
+            if (payload != null)
+                ForwardEvent(payload);
+            return;
+        }
+        if (type == "error")
+        {
+            JToken payload = frame["payload"];
+            string code = SafeString(payload != null ? payload["code"] : null);
+            string message = SafeString(payload != null ? payload["message"] : null);
+            string detail = string.IsNullOrEmpty(message) ? "code " + code : message;
+            Settings.Set(ProviderKey + ".diagnostics.lastError", "Trula WebSocket: " + detail, true);
+            Logger.Warn("Trula: сервер сообщил ошибку: " + detail + ".");
+            return;
+        }
+        // connected, eventUpdate/eventRepeat, pong и прочие кадры игнорируются:
+        // на алёрты влияет только свежий event, а update старого id после
+        // переподключения выглядел бы как повторный донат.
+    }
+
+    private void PollOnce(string token)
+    {
+        List<JObject> events = FetchEvents(token, 100);
+
+        Settings.Set(ProviderKey + ".diagnostics.transport", "rest-polling", true);
+        ProviderDiagnostics.PollOk(Settings, ProviderKey, events.Count);
+
+        if (events.Count == 0)
+            return;
+
+        // Trula хранит историю событий до 7 дней, поэтому первый снимок только
+        // запоминаем: иначе после рестарта old-донаты рассылались бы заново.
+        if (!baselineDone)
+        {
+            foreach (JObject item in events)
+                lock (SeenLock) SeenIds.Add("tr-" + SafeString(item["id"]));
+            baselineDone = true;
+            Logger.Debug("Trula: базовый снимок событий получен (" + events.Count + ").");
+            return;
+        }
+
+        var fresh = new List<JObject>();
+        foreach (JObject item in events)
+        {
+            if (MarkSeen("tr-" + SafeString(item["id"])))
+                fresh.Add(item);
+        }
+        if (fresh.Count == 0)
+            return;
+
+        // Порядок в выдаче Trula не гарантирован, а события в Streamer.bot
+        // должны идти хронологически.
+        fresh.Sort(delegate(JObject a, JObject b)
+        {
+            DateTime ta, tb;
+            if (!DateTime.TryParse(SafeString(a["create_dttm"]), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out ta))
+                ta = DateTime.MinValue;
+            if (!DateTime.TryParse(SafeString(b["create_dttm"]), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out tb))
+                tb = DateTime.MinValue;
+            return ta.CompareTo(tb);
+        });
+        foreach (JObject item in fresh)
+            ForwardEvent(item);
+    }
+
+    private void ForwardEvent(JObject payload)
+    {
+        string eventType = SafeString(payload["type"]).Trim().ToLowerInvariant();
+        if (eventType != "donate")
+        {
+            if (eventType == "redemption")
+                Logger.Debug("Trula: пропущено событие баллов канала " + SafeString(payload["id"]) + ".");
+            return;
+        }
+
+        string id = SafeString(payload["id"]);
+        if (string.IsNullOrEmpty(id))
+            return;
+        if (!MarkSeen("tr-" + id))
+            return;
+
+        UnifiedDonationEvent e = MapEvent(payload);
+        if (e == null)
+            return;
+
+        Settings.Set(ProviderKey + ".diagnostics.lastEventId", id, true);
+        Logger.Debug("Trula: донат " + e.Amount.ToString(CultureInfo.InvariantCulture)
+            + " " + (e.Currency ?? "") + " от " + e.UserName + ".");
+        Action<UnifiedDonationEvent> handler = DonationReceived;
+        if (handler != null)
+            handler(e);
+    }
+
+    private UnifiedDonationEvent MapEvent(JObject payload)
+    {
+        JObject initiator = payload["initiator"] as JObject;
+        string donor = initiator != null ? SafeString(initiator["display_name"]) : "";
+        bool anonymous = initiator != null && SafeString(initiator["is_anonymous"])
+            .Equals("true", StringComparison.OrdinalIgnoreCase);
+        if (string.IsNullOrWhiteSpace(donor))
+            donor = anonymous ? "Аноним" : "Donor";
+
+        string currency = "";
+        JToken currencyToken = payload["currency"];
+        if (currencyToken != null && currencyToken.Type == JTokenType.Object)
+            currency = SafeString(currencyToken["code"]);
+        else if (currencyToken != null)
+            currency = SafeString(currencyToken);
+
+        decimal amount = DonConnectNumbers.ParseDecimal(SafeString(payload["amount"]), 0m);
+
+        DateTime timestamp;
+        string created = SafeString(payload["create_dttm"]);
+        if (!DateTime.TryParse(created, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out timestamp))
+            timestamp = DateTime.UtcNow;
+        if (timestamp.Kind == DateTimeKind.Unspecified)
+            timestamp = DateTime.SpecifyKind(timestamp, DateTimeKind.Utc);
+        timestamp = timestamp.ToUniversalTime();
+
+        var e = new UnifiedDonationEvent
+        {
+            Source = ProviderDisplayName,
+            ProviderName = ProviderDisplayName,
+            EventType = "donation",
+            DonationId = SafeString(payload["id"]),
+            UserName = donor,
+            Amount = amount,
+            Currency = string.IsNullOrWhiteSpace(currency) ? "RUB" : currency,
+            Message = SafeString(payload["message"]),
+            Timestamp = timestamp,
+            IsAnonymous = anonymous,
+            RawJson = payload.ToString(Formatting.None)
+        };
+        return e;
+    }
+
+    private bool MarkSeen(string id)
+    {
+        if (string.IsNullOrEmpty(id) || id == "tr-")
+            return true;
+        lock (SeenLock)
+        {
+            if (SeenIds.Contains(id))
+                return false;
+            SeenIds.Add(id);
+            if (SeenIds.Count > 600)
+            {
+                int removed = 0;
+                var stale = new List<string>();
+                foreach (string item in SeenIds)
+                {
+                    stale.Add(item);
+                    if (++removed >= 200)
+                        break;
+                }
+                foreach (string item in stale)
+                    SeenIds.Remove(item);
+            }
+            return true;
+        }
+    }
+
+    private List<JObject> FetchEvents(string token, int limit)
+    {
+        string url = ApiBase() + "/api/v1/public/events?limit=" + limit.ToString(CultureInfo.InvariantCulture);
+        JObject root = HttpGetJson(url, token);
+
+        var result = new List<JObject>();
+        JArray items = root["events"] as JArray;
+        if (items == null)
+            return result;
+
+        foreach (JToken item in items)
+        {
+            JObject obj = item as JObject;
+            if (obj != null)
+                result.Add(obj);
+        }
+        return result;
+    }
+
+    private JObject HttpGetJson(string url, string token)
     {
         DonConnectNetwork.Configure();
         var request = (HttpWebRequest)WebRequest.Create(url);
         request.Method = "GET";
         DonConnectNetwork.ApplyJsonDefaults(request, 15000);
+        request.Headers["token"] = token;
 
-        using (var response = (HttpWebResponse)request.GetResponse())
-        using (var stream = response.GetResponseStream())
-        using (var reader = new StreamReader(stream, Encoding.UTF8))
-            return reader.ReadToEnd();
+        try
+        {
+            using (var response = (HttpWebResponse)request.GetResponse())
+            using (var reader = new StreamReader(response.GetResponseStream(), Encoding.UTF8))
+            {
+                string body = reader.ReadToEnd();
+                if (string.IsNullOrWhiteSpace(body) || body.TrimStart().StartsWith("<"))
+                    throw new Exception("Trula: сервис вернул HTML вместо JSON (лимит запросов или глушение).");
+                return JObject.Parse(body);
+            }
+        }
+        catch (WebException ex)
+        {
+            var http = ex.Response as HttpWebResponse;
+            if (http != null && (int)http.StatusCode == 401)
+                throw new Exception("Trula: 401 Unauthorized — секретный токен не принят сервисом.");
+            if (http != null && (int)http.StatusCode == 429)
+                throw new Exception("Trula: 429 — слишком частые запросы к REST API.");
+            throw;
+        }
+    }
+
+    private string ApiBase()
+    {
+        string host = Settings.Get(ProviderKey + ".apiHost", DefaultApiHost).Trim().TrimEnd('/');
+        return string.IsNullOrWhiteSpace(host) ? DefaultApiHost : host;
+    }
+
+    private string SocketUrl(string token)
+    {
+        string api = ApiBase();
+        if (api.StartsWith("http://", StringComparison.OrdinalIgnoreCase))
+            api = "ws://" + api.Substring("http://".Length);
+        else if (api.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+            api = "wss://" + api.Substring("https://".Length);
+        return api + "/ws/api?token=" + Uri.EscapeDataString(token);
+    }
+
+    private int PollSeconds()
+    {
+        int value;
+        if (!int.TryParse(Settings.Get(ProviderKey + ".pollSeconds", "25"), out value))
+            value = 25;
+        return Math.Max(15, Math.Min(value, 300));
+    }
+
+    private static bool IsInvalidTokenMessage(string message)
+    {
+        if (string.IsNullOrEmpty(message))
+            return false;
+        return message.IndexOf("401", StringComparison.Ordinal) >= 0
+            || message.IndexOf("Unauthorized", StringComparison.OrdinalIgnoreCase) >= 0
+            || message.IndexOf("authentication_error", StringComparison.OrdinalIgnoreCase) >= 0
+            || message.IndexOf("Неверный токен", StringComparison.OrdinalIgnoreCase) >= 0
+            || message.IndexOf("токен", StringComparison.OrdinalIgnoreCase) >= 0;
+    }
+
+    private static string ReceiveOrThrow(RawWebSocketClient socket, CancellationToken token, string stage)
+    {
+        try
+        {
+            return socket.ReceiveText();
+        }
+        catch (Exception ex)
+        {
+            if (token.IsCancellationRequested)
+                throw new OperationCanceledException(stage, ex);
+            if (ex is EndOfStreamException || ex is System.Net.Sockets.SocketException)
+                return null;
+            throw;
+        }
+    }
+
+    private void CloseSocket()
+    {
+        RawWebSocketClient socket = Socket;
+        Socket = null;
+        if (socket == null)
+            return;
+        try { socket.Abort(); } catch { }
+        try { socket.Dispose(); } catch { }
+    }
+
+    private static async Task DelaySafe(int ms, CancellationToken token)
+    {
+        try { await Task.Delay(ms, token).ConfigureAwait(false); }
+        catch (OperationCanceledException) { }
     }
 
     private static string SafeString(JToken token)
     {
-        return token == null ? "" : token.ToString();
-    }
-
-    private static decimal SafeDecimal(string value)
-    {
-        decimal result;
-        return DonConnectNumbers.TryParseDecimal(value, out result) ? result : 0;
-    }
-
-    private static DateTime SafeDate(string value)
-    {
-        DateTime parsed;
-        return DateTime.TryParse(value, null, DateTimeStyles.RoundtripKind, out parsed) ? parsed.ToUniversalTime() : DateTime.UtcNow;
-    }
-
-    private static string FirstNonEmpty(params string[] values)
-    {
-        foreach (string value in values)
-            if (!string.IsNullOrWhiteSpace(value))
-                return value;
-        return "";
+        return token == null || token.Type == JTokenType.Null ? "" : token.ToString();
     }
 }
 
@@ -6848,7 +8253,7 @@ public class DonConnectWidgetServer
 {
     private const string Host = "127.0.0.1";
     private const int DefaultPort = 3987;
-    private const string EditorVersion = "0.13.0-beta.3.21";
+    private const string EditorVersion = "0.13.0-beta.3.23";
     private const int MaxHttpBodyBytes = 48 * 1024 * 1024;
     private const int MaxAlertMediaBytes = 32 * 1024 * 1024;
     private readonly BridgeSettings BridgeSettings;
@@ -8451,6 +9856,7 @@ public class DonConnectWidgetServer
         result["destream"] = ProviderClientState("destream", "clientId", "accessToken");
         result["donatex"] = ProviderClientState("donatex", "accessToken");
         result["oda"] = ProviderClientState("oda", "accessToken", "refreshToken");
+        result["trula"] = ProviderClientState("trula", "token");
         result["generic"] = ProviderClientState("generic", "endpoint", "token");
         result["secretsMasked"] = true;
         return result;
@@ -8483,12 +9889,14 @@ public class DonConnectWidgetServer
             SaveProviderInput(providers, "destream", "clientId", "accessToken");
             SaveProviderInput(providers, "donatex", "accessToken");
             SaveProviderInput(providers, "oda", "accessToken", "refreshToken");
+            SaveProviderInput(providers, "trula", "token");
             SaveProviderInput(providers, "generic", "endpoint", "token");
 
             BridgeSettings.Set("donatepayru.apiHost", "https://donatepay.ru", true);
             BridgeSettings.Set("donatepayeu.apiHost", "https://donatepay.eu", true);
             BridgeSettings.Set("donatex.apiBase", BridgeSettings.Get("donatex.apiBase", "https://donatex.gg/api"), true);
             BridgeSettings.Set("oda.apiBase", BridgeSettings.Get("oda.apiBase", "https://api.oda.digital"), true);
+            BridgeSettings.Set("trula.apiHost", "https://trula.io", true);
             BridgeSettings.Set("donationalerts.authMode", "own", true);
 
             WriteJson(stream, ProviderSettingsForClient());
@@ -8541,6 +9949,10 @@ public class DonConnectWidgetServer
             && string.IsNullOrWhiteSpace(ProposedProviderValue(providers, "oda", "accessToken"))
             && string.IsNullOrWhiteSpace(ProposedProviderValue(providers, "oda", "refreshToken")))
             throw new InvalidOperationException("ODA: войдите в аккаунт ODA или вставьте готовые токены.");
+
+        if (ProposedProviderEnabled(providers, "trula")
+            && string.IsNullOrWhiteSpace(ProposedProviderValue(providers, "trula", "token")))
+            throw new InvalidOperationException("Trula: вставьте секретный токен из личного кабинета Trula -> Интеграция.");
     }
 
     private bool ProposedProviderEnabled(JObject providers, string providerKey)
@@ -8592,7 +10004,7 @@ public class DonConnectWidgetServer
                 case "streamlabs": fields = new[] { "enabled", "token", "accessToken", "refreshToken", "expiresAtUtc", "clientId", "clientSecret", "lastDonationId" }; break;
                 case "streamelements": fields = new[] { "enabled", "accountId", "jwtToken" }; break;
                 case "donatepayru":
-                case "donatepayeu": fields = new[] { "enabled", "apiKey", "lastTransactionId", "seenDonationIds", "enabledAt" }; break;
+                case "donatepayeu": fields = new[] { "enabled", "apiKey", "lastTransactionId", "seenDonationIds", "enabledAt", "userId" }; break;
                 case "donatex": fields = new[] { "enabled", "accessToken" }; break;
                 case "oda": fields = new[] { "enabled", "accessToken", "refreshToken", "expiresAtUtc", "lastTimestamp", "seenDonationIds", "enabledAt" }; break;
                 case "donatestream": fields = new[] { "enabled", "token", "endpoint" }; break;
@@ -8603,7 +10015,7 @@ public class DonConnectWidgetServer
 
             foreach (string field in fields)
                 BridgeSettings.Set(provider + "." + field, "", true);
-            foreach (string field in new[] { "connection", "lastError", "lastSuccessAt", "lastAttemptAt", "nextRetryAt", "polling" })
+            foreach (string field in new[] { "connection", "lastError", "lastSuccessAt", "lastAttemptAt", "nextRetryAt", "polling", "lastApiCallAt", "nextApiCallAt" })
                 BridgeSettings.Set(provider + ".diagnostics." + field, "", true);
 
             WriteJson(stream, ProviderSettingsForClient());
@@ -11601,6 +13013,7 @@ public class DonConnectWidgetServer
     <details class=""provider"" data-provider=""donatepayru""><summary><span>DonatePay RU</span><strong class=""health"" data-health></strong></summary><div class=""provider-body""><div><label class=""enable""><input type=""checkbox"" data-enabled> Подключить</label></div><div class=""fields""><div class=""health-detail"" data-health-detail></div><label>API key<input type=""password"" data-field=""apiKey"" autocomplete=""off""></label><a class=""link"" href=""https://donatepay.ru/page/api"" target=""_blank"" rel=""noreferrer"">Открыть страницу API</a><div class=""saved"" data-saved></div></div></div></details>
     <details class=""provider"" data-provider=""donatepayeu""><summary><span>DonatePay EU</span><strong class=""health"" data-health></strong></summary><div class=""provider-body""><div><label class=""enable""><input type=""checkbox"" data-enabled> Подключить</label></div><div class=""fields""><div class=""health-detail"" data-health-detail></div><label>API key<input type=""password"" data-field=""apiKey"" autocomplete=""off""></label><a class=""link"" href=""https://donatepay.ru/page/api"" target=""_blank"" rel=""noreferrer"">Открыть страницу API</a><div class=""saved"" data-saved></div></div></div></details>
     <details class=""provider"" data-provider=""oda""><summary><span>ODA</span><strong class=""health"" data-health></strong></summary><div class=""provider-body""><div><p>ODA уже агрегирует несколько донатных сервисов. Не включайте здесь те же аккаунты отдельно без проверки дублей.</p><label class=""enable""><input type=""checkbox"" data-enabled> Подключить</label><div class=""hint""><b>Безопасный вход.</b> Локальный DonConnect передаёт логин и пароль только на auth.oda.digital, не записывая их в настройки или логи.</div></div><div class=""fields""><div class=""health-detail"" data-health-detail></div><div class=""setup-steps""><section class=""setup-step""><h3>Проверьте аккаунт ODA</h3><p>Убедитесь, что вход на официальном сайте работает и нужные площадки подключены внутри ODA.</p><a class=""link"" href=""https://widgets.oda.digital"" target=""_blank"" rel=""noreferrer"">Открыть ODA</a></section><section class=""setup-step""><h3>Войдите через DonConnect</h3><label>Логин или e-mail ODA<input type=""text"" id=""odaLogin"" autocomplete=""username"" placeholder=""Логин ODA""></label><label>Пароль ODA<input type=""password"" id=""odaPassword"" autocomplete=""current-password"" placeholder=""Пароль не сохраняется""></label><button type=""button"" class=""primary"" id=""authorizeOda"">Подключить ODA</button></section></div><details class=""advanced""><summary>Ручной ввод токенов</summary><div class=""advanced-fields""><p>Используйте только если вы уже получили токены ODA другим способом.</p><label>ID/access token<input type=""password"" data-field=""accessToken"" autocomplete=""off""></label><label>Refresh token<input type=""password"" data-field=""refreshToken"" autocomplete=""off""></label><a class=""link"" href=""https://opendonationassistant.mintlify.app/auth"" target=""_blank"" rel=""noreferrer"">Документация ODA</a></div></details><div class=""saved"" data-saved></div></div></div></details>
+    <details class=""provider"" data-provider=""trula""><summary><span>Trula</span><strong class=""health"" data-health></strong></summary><div class=""provider-body""><div><p>DonConnect получает донаты через официальный WebSocket Trula — без опроса API и лимитов частоты запросов.</p><label class=""enable""><input type=""checkbox"" data-enabled> Подключить</label></div><div class=""fields""><div class=""health-detail"" data-health-detail></div><label>Секретный токен<input type=""password"" data-field=""token"" autocomplete=""off"" placeholder=""Токен из раздела Интеграция""></label><a class=""link"" href=""https://trula.io/lk/integration"" target=""_blank"" rel=""noreferrer"">Выпустить токен в Trula</a><div class=""hint"">Токену нужно только право чтения событий (events:read). Введите его в разделе «Интеграция» → «Добавить».</div><div class=""saved"" data-saved></div></div></div></details>
     <details class=""provider"" data-provider=""streamelements""><summary><span>StreamElements</span><strong class=""health"" data-health></strong></summary><div class=""provider-body""><div><label class=""enable""><input type=""checkbox"" data-enabled> Подключить</label></div><div class=""fields""><div class=""health-detail"" data-health-detail></div><label>Account ID<input type=""text"" data-field=""accountId"" autocomplete=""off""></label><label>JWT token<input type=""password"" data-field=""jwtToken"" autocomplete=""off""></label><a class=""link"" href=""https://streamelements.com/dashboard/account/channels"" target=""_blank"" rel=""noreferrer"">Аккаунт StreamElements</a><div class=""saved"" data-saved></div></div></div></details>
     <details class=""provider"" data-provider=""streamlabs""><summary><span>Streamlabs</span><strong class=""health"" data-health></strong></summary><div class=""provider-body""><div><p>DonConnect использует официальный Streamlabs API v2 с правом чтения донатов.</p><label class=""enable""><input type=""checkbox"" data-enabled> Подключить</label></div><div class=""fields""><div class=""health-detail"" data-health-detail></div><div class=""setup-steps""><section class=""setup-step""><h3>Скопируйте Redirect URL</h3><div class=""copy-value""><code id=""streamlabsRedirectUrl"">http://127.0.0.1:8598/donconnect/streamlabs/callback/</code><button type=""button"" data-copy-target=""streamlabsRedirectUrl"">Копировать URL</button></div></section><section class=""setup-step""><h3>Создайте приложение Streamlabs</h3><p>Укажите Redirect URL выше. Пока приложение не одобрено Streamlabs, добавьте свой аккаунт в whitelist приложения.</p><div class=""row""><a class=""link"" href=""https://dev.streamlabs.com/docs/register-your-application"" target=""_blank"" rel=""noreferrer"">Инструкция Streamlabs</a><a class=""link"" href=""https://streamlabs.com/dashboard#/settings/api-settings"" target=""_blank"" rel=""noreferrer"">API settings</a></div></section><section class=""setup-step""><h3>Вставьте данные приложения</h3><label>Client ID<input type=""text"" data-field=""clientId"" autocomplete=""off"" placeholder=""Client ID""></label><label>Client Secret<input type=""password"" data-field=""clientSecret"" autocomplete=""off"" placeholder=""Client Secret""></label><label>Готовый access token, если он уже есть<input type=""password"" data-field=""accessToken"" autocomplete=""off"" placeholder=""Необязательно при OAuth""></label></section><section class=""setup-step""><h3>Сохраните и авторизуйтесь</h3><button type=""button"" class=""primary"" id=""authorizeStreamlabs"">Авторизовать Streamlabs</button></section></div><div class=""saved"" data-saved></div></div></div></details>
     <details class=""provider"" data-provider=""donatestream""><summary><span>Donate.Stream</span><strong class=""health"" data-health></strong></summary><div class=""provider-body""><div><label class=""enable""><input type=""checkbox"" data-enabled> Подключить</label></div><div class=""fields""><div class=""health-detail"" data-health-detail></div><label>Token<input type=""password"" data-field=""token"" autocomplete=""off""></label><label>Endpoint, если используется<input type=""text"" data-field=""endpoint"" autocomplete=""off""></label><div class=""saved"" data-saved></div></div></div></details>
@@ -11761,7 +13174,7 @@ public class DonConnectWidgetServer
   </style>
 </head>
 <body>
-  <header><div class=""brand-title""><h1>DonConnect Editors</h1><span class=""version-badge"">0.13.0-beta.3.21</span></div><div class=""header-actions""><a class=""header-link"" id=""providersLink"" href=""/donconnect/providers"">Providers</a><label class=""language""><span id=""languageLabel"">Language</span><select id=""languageSelect""><option value=""en"">English</option><option value=""ru"">&#1056;&#1091;&#1089;&#1089;&#1082;&#1080;&#1081;</option><option value=""uk"">&#1059;&#1082;&#1088;&#1072;&#1111;&#1085;&#1089;&#1100;&#1082;&#1072;</option></select></label></div></header>  <main>
+  <header><div class=""brand-title""><h1>DonConnect Editors</h1><span class=""version-badge"">0.13.0-beta.3.23</span></div><div class=""header-actions""><a class=""header-link"" id=""providersLink"" href=""/donconnect/providers"">Providers</a><label class=""language""><span id=""languageLabel"">Language</span><select id=""languageSelect""><option value=""en"">English</option><option value=""ru"">&#1056;&#1091;&#1089;&#1089;&#1082;&#1080;&#1081;</option><option value=""uk"">&#1059;&#1082;&#1088;&#1072;&#1111;&#1085;&#1089;&#1100;&#1082;&#1072;</option></select></label></div></header>  <main>
     <section class=""controls"">
       <nav class=""tabs""><button class=""tab active"" data-tab=""donation"">Donation</button><button class=""tab"" data-tab=""goal"">Goal</button><button class=""tab"" data-tab=""milestones"">Goal milestones</button><button class=""tab"" data-tab=""timer"">Timer</button><button class=""tab"" data-tab=""credits"">Credits</button><button class=""tab"" data-tab=""leaderboard"">Leaderboard</button><button class=""tab"" data-tab=""filter"">Blocked</button><button class=""tab"" data-tab=""history"">OBS Dock</button></nav>
 
@@ -12707,11 +14120,20 @@ public class DonConnectWidgetServer
         if (preview) showPreview();
         return;
       }
-      if (data.eventId !== lastEventId) {
+      if (data.eventId === lastEventId)
+        return;
+      if (data.eventId < lastEventId) {
+        // Виджет-сервер перезапустился и счётчик событий сбросился
+        // (в latest лежит заглушка Widget Test). Синхронизируем молча,
+        // иначе каждый рестарт Streamer.bot показывал бы ложный алёрт.
         lastEventId = data.eventId;
         donation = data.donation || donation;
-        render(true);
+        render(false);
+        return;
       }
+      lastEventId = data.eventId;
+      donation = data.donation || donation;
+      render(true);
     }
     function applySettings(current) {
       if (!current) return;

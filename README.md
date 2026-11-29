@@ -63,6 +63,8 @@ The provider page includes direct links to the relevant service dashboards and A
 - ODA can be connected with the regular account login on DonConnect's local provider page; manual token fields remain available under the advanced section.
 - ODA docs: https://opendonationassistant.mintlify.app/auth
 - Donate.Stream: https://donate.stream/
+- Trula: secret token in the Trula dashboard, "Integration" section (https://trula.io/lk/integration); API docs: https://trula.io/docs
+- Streamlabs API and app registration: https://dev.streamlabs.com/docs/register-your-application
 
 Streamlabs, Donate.Stream, and deStream already have provider implementations. StreamEngine is currently shown as **In development**.
 

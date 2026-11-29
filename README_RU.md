@@ -60,6 +60,7 @@ DonationAlerts получает новые донаты через официа�
 - ODA: обычный вход выполняется прямо на локальной странице DonConnect; ручной ввод токенов оставлен в раскрываемом разделе для опытных пользователей.
 - Документация ODA: https://opendonationassistant.mintlify.app/auth
 - Donate.Stream: https://donate.stream/
+- Trula: секретный токен в личном кабинете Trula, раздел «Интеграция» (https://trula.io/lk/integration); документация API: https://trula.io/docs
 - Streamlabs API и регистрация приложения: https://dev.streamlabs.com/docs/register-your-application
 
 Streamlabs, Donate.Stream и deStream уже имеют реализации провайдеров. StreamEngine пока отображается как **В разработке**.
